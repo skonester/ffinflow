@@ -42,7 +42,7 @@ export async function runProcess(binary: string, args: string[], signal: AbortSi
   });
 }
 
-function parseProbe(text: string): MediaProbe {
+export function parseProbe(text: string): MediaProbe {
   const value: unknown = JSON.parse(text);
   if (!value || typeof value !== "object" || !("streams" in value) || !Array.isArray(value.streams)) throw new Error("Invalid FFprobe response.");
   for (const stream of value.streams as unknown[]) {

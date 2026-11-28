@@ -69,6 +69,18 @@ Determines how each media file should be processed:
 | `audio` | Audio codec incompatible | Re-encode audio to FLAC/AAC |
 | `convert` | Video codec incompatible | Full re-encode to H.264 |
 
+#### `src/media/convert-plan.ts` / `src/media/convert-service.ts`
+
+User-initiated **Convert Media** (`convert-media`, `convert-cancel`, `convert-progress` IPC; UI in `src/modules/convertDialog.ts`). Separate from playback preparation, which it does not affect.
+
+- `createConvertPlan()` decides per track: every video and audio track is kept for video formats (cover art excluded); audio formats keep the default audio track. Subtitles are kept where the container supports them (text → `mov_text` for MP4/MOV; text and bitmap copied into MKV, plus font attachments).
+- Stream copy: a track is copied only when it already matches the target codec (H.264 must be 8-bit 4:2:0 so "MP4" stays portable) and no setting that changes it is in use (resolution, "Smaller file", audio adjustments). If a copy fails, the service re-encodes everything once (`forceEncode`).
+- "Keep original codecs" formats (`mp4-copy`, `mkv-copy`) list the codecs they keep as-is in `FormatSpec.keep` and always copy those, ignoring the Fast copy checkbox. Copied HEVC in MP4/MOV is tagged `hvc1`.
+- Each re-encoded track carries an `EncodeReason`; `describeConvertPlan()` turns the plan into the dialog's "what will happen" box via the `convert-preview` IPC (`ConvertService.preview()`, probe only, writes nothing).
+- Re-encodes always use `yuv420p` for H.264 and pad odd dimensions to even. Resolution caps the short side and never upscales. Opus audio is remapped to a layout libopus accepts (e.g. 5.1(side) → 5.1).
+- Options arriving over IPC are validated by `normalizeConvertOptions()`; defaults match the converter's original output (x264 medium / CRF 23).
+- Output goes to a hidden `.ffinflow-convert-<uuid>.part` file in the destination folder and is renamed only on success, so stopping or failing never leaves a partial file or damages an existing one.
+
 ---
 
 ### Downloader Engine (`src/downloader/engine.ts`)

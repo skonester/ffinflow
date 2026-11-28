@@ -1,4 +1,6 @@
 import { MediaPreparationService } from "./media/preparation-service";
+import { ConversionCancelledError, ConvertService } from "./media/convert-service";
+import { isConvertFormat, normalizeConvertOptions } from "./media/convert-plan";
 import { DownloaderStore } from "./downloader/store";
 import { DownloadEngine } from "./downloader/engine";
 import { registerDownloaderIpc } from "./downloader/ipc";
@@ -155,6 +157,9 @@ function formatProbeInfo(filePath, metadata) {
 // ==============================================================================
 
 let preparationService: MediaPreparationService | undefined;
+// Declared up here (and created on first use) because "before-quit" can fire while this
+// module is still loading: a second instance calls app.quit() during startup.
+let convertService: ConvertService | undefined;
 let preparationRequest = 0;
 let activePreparationPath = "";
 
@@ -182,7 +187,7 @@ async function interceptAndFixAudio(input: unknown): Promise<string> {
   }
 }
 
-app.on("before-quit", () => { preparationService?.dispose(); void downloadEngine?.shutdown(); });
+app.on("before-quit", () => { preparationService?.dispose(); convertService?.dispose(); void downloadEngine?.shutdown(); });
 
 // ==============================================================================
 // AGENT: OS-LEVEL INTAKE ROUTING
@@ -513,72 +518,48 @@ ipcMain.handle("probe-media-info", async (_, filePath) => {
 // ==============================================================================
 // AGENT: USER-INITIATED FORMAT CONVERSION
 // ==============================================================================
-// Reuses the ffmpeg binary already bundled with the app (FFMPEG_PATH above)
-// instead of pulling in a separate copy, so conversion works the same in dev
-// and in packaged builds with no extra download step.
-const CONVERT_OUTPUT_CODECS = {
-  mp4: { videoCodec: "libx264", audioCodec: "aac" },
-  mkv: { videoCodec: "libx264", audioCodec: "aac" },
-  "mkv-av1": { videoCodec: "libsvtav1", audioCodec: "libopus" },
-  mov: { videoCodec: "libx264", audioCodec: "aac" },
-  mp3: { audioCodec: "libmp3lame", audioOnly: true },
-  wav: { audioCodec: "pcm_s16le", audioOnly: true },
-  ogg: { audioCodec: "libvorbis", audioOnly: true },
-  flac: { audioCodec: "flac", audioOnly: true },
-  m4a: { audioCodec: "aac", audioOnly: true },
-  aac: { audioCodec: "aac", audioOnly: true },
-};
-
-let activeConvertCommand = null;
-
-function convertMedia(inputPath, outputPath, format): Promise<void> {
-  const settings = CONVERT_OUTPUT_CODECS[format];
-  if (!settings) return Promise.reject(new Error(`Unsupported output format: ${format}`));
-
-  return new Promise<void>((resolve, reject) => {
-    const command = ffmpeg(toFfprobePath(inputPath));
-    if (settings.audioOnly) command.noVideo();
-    else command.videoCodec(settings.videoCodec);
-    command.audioCodec(settings.audioCodec);
-
-    activeConvertCommand = command;
-    command
-      .on("progress", (progress) => {
-        if (!mainWindow) return;
-        const percent = Number(progress.percent);
-        if (Number.isFinite(percent)) mainWindow.webContents.send("convert-progress", Math.max(0, Math.min(99, Math.round(percent))));
-      })
-      .on("end", () => {
-        activeConvertCommand = null;
-        resolve();
-      })
-      .on("error", (err) => {
-        activeConvertCommand = null;
-        reject(err);
-      })
-      .save(outputPath);
-  });
+// Reuses the ffmpeg binary already bundled with the app (FFMPEG_PATH above).
+// Track selection, stream copy and encoder settings live in media/convert-plan.ts;
+// media/convert-service.ts writes through a temp file so a stopped or failed
+// conversion never leaves a partial file (or clobbers an existing one).
+function getConvertService(): ConvertService {
+  convertService ??= new ConvertService({ ffmpegPath: FFMPEG_PATH, ffprobePath: FFPROBE_PATH });
+  return convertService;
 }
 
 ipcMain.handle("convert-select-output", async (_, defaultName) => {
   if (!mainWindow) return null;
-  const result = await dialog.showSaveDialog(mainWindow, { defaultPath: defaultName });
+  const extension = path.extname(String(defaultName || "")).slice(1);
+  const result = await dialog.showSaveDialog(mainWindow, {
+    defaultPath: defaultName,
+    filters: extension ? [{ name: extension.toUpperCase(), extensions: [extension] }] : [],
+  });
   return result.canceled ? null : result.filePath;
 });
 
-ipcMain.handle("convert-media", async (_, inputPath, outputPath, format) => {
+ipcMain.handle("convert-media", async (_, inputPath, outputPath, format, options) => {
   try {
-    await convertMedia(normalizeMediaPath(inputPath), outputPath, format);
-    if (mainWindow) mainWindow.webContents.send("convert-progress", 100);
-    return { success: true };
+    if (!isConvertFormat(format)) throw new Error(`Unsupported output format: ${format}`);
+    const result = await getConvertService().convert(normalizeMediaPath(inputPath), outputPath, format, normalizeConvertOptions(options), (progress) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("convert-progress", progress);
+    });
+    return { success: true, ...result };
+  } catch (error) {
+    if (error instanceof ConversionCancelledError) return { success: false, cancelled: true };
+    log.error("Conversion failed:", error);
+    return { success: false, error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+ipcMain.handle("convert-preview", async (_, inputPath, format, options) => {
+  try {
+    if (!isConvertFormat(format)) throw new Error(`Unsupported output format: ${format}`);
+    return { success: true, summary: await getConvertService().preview(normalizeMediaPath(inputPath), format, normalizeConvertOptions(options)) };
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : String(error) };
   }
 });
 
-ipcMain.on("convert-cancel", () => {
-  activeConvertCommand?.kill("SIGKILL");
-  activeConvertCommand = null;
-});
+ipcMain.on("convert-cancel", () => convertService?.cancel());
 
 export {};

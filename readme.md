@@ -41,7 +41,7 @@ A desktop media player and downloader for **Windows and Linux**, built with Elec
 - Media info overlay (codec, resolution, bitrate, audio/subtitle tracks)
 - 18 built-in visual themes, with **Tokyo Night** as the default
 - Remembers playback position, volume, and playlist between sessions
-- **Convert Media** for video and audio exports, including H.264 and AV1 video
+- **Convert Media** for video and audio exports (H.264, AV1, MP3, FLAC and more), including **keep-original-codecs MP4/MKV** that change the container in seconds, presets and quality settings, and a preview of which tracks will be copied or re-encoded. See [Convert Media](#-convert-media)
 - Built-in yt-dlp downloader: open the download icon in the bottom controls or **File → Download Media...**, choose video/audio options, track progress, pause or resume jobs, and browse downloaded files
 - Optional video/audio file associations in the Windows installer
 
@@ -87,6 +87,58 @@ The Flatpak package supports Wayland and X11 and has access to your home directo
 Playback depends on the file's container, codecs, and the system's decoding capabilities. The bundled FFmpeg engine prepares incompatible files before playback. For example, E-AC3 or DTS audio can be converted while compatible HEVC video is retained.
 
 Prepared files are saved **beside the original** as `<name>_FIXED.mp4`. If that name is occupied, a number is added. The original file is preserved, and validated conversions are reused when reopening it. A small `.ffinflow.json` sidecar records the conversion. The source directory must be writable when preparation is needed.
+
+### 🔄 Convert Media
+
+Open **File → Convert Media...** (Ctrl+Shift+V), pick a file and an output format, then press **Convert**. The file playing now is selected automatically.
+
+#### New in 1.5.6
+
+- **Keep original codecs (fast)**: two new output formats, MP4 and MKV, that change only the container and copy the video and audio untouched. A 2-hour 1080p HEVC movie takes seconds instead of the better part of an hour.
+- **"What will happen" box**: before you convert, the dialog lists every track and says whether it will be **copied** (fast) or **re-encoded** (slow), and why.
+- **Settings**: optional presets and controls for resolution, quality, encoding speed, audio bitrate, channels, sample rate, volume, and removing audio.
+- **Detailed progress**: speed, frames per second, current file size, time elapsed, and time remaining.
+- **Stop keeps your work**: stopping keeps the dialog open with your file and settings, and leaves no half-written file. An existing file is replaced only once the new one is complete.
+- **More reliable output**: every audio track and compatible subtitles are kept. 10-bit or odd-sized video becomes a standard 8-bit H.264 that plays everywhere, and MKV (AV1) no longer fails on 5.1 surround audio.
+
+#### Fast copy: how to get a quick conversion
+
+Re-encoding (compressing the video again) is what makes a conversion slow. **Fast copy** skips it by copying a track as it is, which takes seconds and loses no quality. Whether that can happen depends on the **output format you choose**:
+
+| Output format | Video is copied when the source is… | Audio is copied when the source is… |
+| :--- | :--- | :--- |
+| **MP4 – keep original codecs (fast)** | H.264, HEVC (H.265), AV1, VP9, MPEG-4 | AAC, MP3, AC3, E-AC3 (DDP), Opus, FLAC, ALAC |
+| **MKV – keep original codecs (fast)** | anything | anything |
+| MP4 / MKV / MOV Video | 8-bit H.264 only | AAC only |
+| MKV Video (AV1) | AV1 only | Opus only |
+| Audio formats (MP3, FLAC…) | — | already in that format |
+
+The standard **MP4 / MKV / MOV Video** formats always produce H.264 + AAC so the result plays on any device. A file that is already HEVC, AV1, VP9, or 10-bit is therefore re-encoded, **even with Fast copy turned on**. For example, a typical `1080p x265 10bit DDP5.1` movie converted to **MP4 Video** is fully re-encoded (about 40 minutes for a 2-hour film on a mid-range PC). Converted to **MP4 – keep original codecs**, it finishes in seconds.
+
+**To get a fast copy:**
+
+1. Choose **MP4 – keep original codecs (fast)** or **MKV – keep original codecs (fast)**. Pick MKV if the source has tracks MP4 can't hold (for example DTS or TrueHD audio, or image-based subtitles).
+2. Leave **Settings → Resolution** on *Original* and **Quality** on anything other than *Smaller file*. Shrinking a video always requires a re-encode.
+3. Leave the audio settings (bitrate, channels, sample rate, volume) on *Automatic / Original / Unchanged*.
+4. For the standard formats, keep **Settings → Fast copy when possible** ticked. It is on by default. The keep-original formats always copy and don't show this option.
+
+Check the box under the format list before pressing Convert. **⚡ Fast copy: nothing is re-encoded** means it will finish quickly. Otherwise each re-encoded track shows the reason, and the box suggests a keep-original format when that would avoid it.
+
+> A copied file keeps its original codecs, so the device that plays it must support them. HEVC needs HEVC support, and E-AC3 or DTS audio isn't supported by every player. ffinflow itself plays these files; it converts unsupported audio automatically when the file is opened.
+
+#### Settings
+
+Click **▸ Settings** in the dialog. Every setting is optional; with the defaults the quality is the same as earlier versions.
+
+| Setting | What it does |
+| :--- | :--- |
+| Preset | One-click combinations: *Standard*, *Web (1080p)*, *Smaller file (720p)*, *High quality*; for audio formats *Standard*, *Speech / podcast*, *Hi-Fi* |
+| Resolution | Original, 1080p, 720p, or 480p. Limits the shorter side, so portrait videos work too, and never upscales |
+| Quality | High (larger file), Standard, or Smaller file |
+| Encoding speed | Faster, Balanced, or Slower (smaller file at the same quality) |
+| Remove audio | Saves the video with no sound |
+| Audio bitrate / Channels / Sample rate / Volume | Bitrate 128–320 kbps, stereo or mono downmix, 44.1 or 48 kHz, volume −6 to +6 dB |
+| Fast copy when possible | Copies tracks that are already in the target format (see above) |
 
 ### ⌨️ Keyboard Shortcuts
 
