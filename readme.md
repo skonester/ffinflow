@@ -208,7 +208,7 @@ npm test
 
 Run `npm start` to launch the development player after preparing the binaries for your platform.
 
-The [Windows release workflow](.github/workflows/windows-release.yml) builds the installer. The [Linux release workflow](.github/workflows/linux-release.yml) builds and attaches the Flatpak after a successful manually triggered Windows release, or can be run independently. The Linux workflow also includes the container-specific setup used in CI.
+The unified [release workflow](.github/workflows/release.yml) builds the Windows installer and Linux Flatpak in parallel (including the container-specific setup used in CI), then attaches both artifacts and publishes the GitHub release once both builds succeed.
 
 ### 📄 License
 
