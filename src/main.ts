@@ -30,21 +30,31 @@ if (process.env.DEBUG_PURGE === 'true') {
   console.log("Agent: Debug Purge active. Memory cleared.");
 }
 
-const isHardwareAccelerated = store.get("hardwareAcceleration", true);
+type HardwareAccelerationMode = "auto" | "high-performance" | "off";
+
+function resolveHardwareAccelerationMode(): HardwareAccelerationMode {
+  const saved = store.get("hardwareAccelerationMode");
+  if (saved === "auto" || saved === "high-performance" || saved === "off") return saved;
+  return store.get("hardwareAcceleration", true) === false ? "off" : "auto";
+}
+
+const activeHardwareAccelerationMode: HardwareAccelerationMode = resolveHardwareAccelerationMode();
 
 const remoteMain = require("@electron/remote/main");
 remoteMain.initialize();
 
-if (isHardwareAccelerated) {
-  app.commandLine.appendSwitch("force_high_performance_gpu");
-  app.commandLine.appendSwitch("ignore-gpu-blacklist");
-  app.commandLine.appendSwitch("enable-gpu-rasterization");
-  app.commandLine.appendSwitch("enable-zero-copy");
-  app.commandLine.appendSwitch("enable-accelerated-video-decode");
-  app.commandLine.appendSwitch("enable-native-gpu-memory-buffers");
-  app.commandLine.appendSwitch("enable-hardware-overlays", "single-fullscreen");
-  app.commandLine.appendSwitch("enable-features", "VaapiVideoDecoder");
-  app.commandLine.appendSwitch("enable-features", "PlatformHEVCDecoderSupport");
+if (activeHardwareAccelerationMode === "off") {
+  app.disableHardwareAcceleration();
+} else {
+  const enableFeatures = ["PlatformHEVCDecoderSupport"];
+  if (process.platform === "linux") enableFeatures.push("VaapiVideoDecoder");
+  app.commandLine.appendSwitch("enable-features", enableFeatures.join(","));
+
+  if (activeHardwareAccelerationMode === "high-performance") {
+    app.commandLine.appendSwitch("force_high_performance_gpu");
+    app.commandLine.appendSwitch("enable-gpu-rasterization");
+    app.commandLine.appendSwitch("enable-accelerated-video-decode");
+  }
 }
 
 log.transports.file.level = "debug";
@@ -252,11 +262,11 @@ function createWindow() {
     height: 800,
     minWidth: 800,
     minHeight: 600,
+    show: false,
     webPreferences: {
       nodeIntegration: true,
       contextIsolation: false,
       devTools: !app.isPackaged,
-      powerPreferences: "high-performance",
       webSecurity: false, // <-- Added to allow local file loading via file:///
       contentSecurityPolicy: `
           default-src 'self';
@@ -273,6 +283,14 @@ function createWindow() {
   });
 
   const createdWindow = mainWindow;
+  let shown = false;
+  const showWindowOnce = () => {
+    if (shown || createdWindow.isDestroyed()) return;
+    shown = true;
+    createdWindow.show();
+  };
+  createdWindow.once("ready-to-show", showWindowOnce);
+  setTimeout(showWindowOnce, 2000);
   createdWindow.on("closed", () => {
     if (mainWindow === createdWindow) mainWindow = null;
   });
@@ -312,6 +330,28 @@ function createWindow() {
     }
   });
 }
+
+ipcMain.handle("hw-accel:get-settings", () => ({
+  mode: resolveHardwareAccelerationMode(),
+  activeMode: activeHardwareAccelerationMode,
+  platform: process.platform,
+}));
+
+ipcMain.handle("hw-accel:set-mode", (_event, mode: unknown, restartNow = false) => {
+  if (mode !== "auto" && mode !== "high-performance" && mode !== "off") {
+    throw new Error("Invalid hardware acceleration mode.");
+  }
+  store.set("hardwareAccelerationMode", mode);
+  store.set("hardwareAcceleration", mode !== "off");
+  BrowserWindow.getAllWindows().forEach((win) => {
+    if (!win.isDestroyed()) win.webContents.send("toggle-hardware-acceleration", mode !== "off");
+  });
+  if (restartNow) {
+    app.relaunch();
+    app.exit();
+  }
+  return { mode, activeMode: activeHardwareAccelerationMode };
+});
 
 app.whenReady().then(() => {
   createWindow();

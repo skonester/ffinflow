@@ -92,6 +92,12 @@ Prepared files are saved **beside the original** as `<name>_FIXED.mp4`. If that 
 
 Open **File → Convert Media...** (Ctrl+Shift+V), pick a file and an output format, then press **Convert**. The file playing now is selected automatically.
 
+#### New in 1.5.8
+
+- **Faster, freeze-free first launch**: removed aggressive Chromium GPU flags (`ignore-gpu-blacklist`, `enable-zero-copy`, `enable-native-gpu-memory-buffers`, `enable-hardware-overlays`, unconditional `force_high_performance_gpu`) that could stall multi-GPU and DisplayLink USB setups on startup. Also merged `enable-features` into a single switch (with `VaapiVideoDecoder` scoped to Linux only), removed the invalid `powerPreferences` option, and waited for `ready-to-show` before displaying the main window.
+- **Hardware Acceleration options screen**: **Help → Hardware Acceleration...** now opens a settings dialog displaying your detected GPU and letting you choose between **Safe / Automatic (Recommended)**, **High Performance (Discrete GPU)**, and **Software Only (Off)**, with **Save & Restart** or **Save (Restart Later)**.
+- **Unified release workflow**: consolidated Windows and Linux CI releases into `.github/workflows/release.yml` so both builds run in parallel and publish together under a single release.
+
 #### New in 1.5.7
 
 - **Built-in `yt-dlp` updater**: the Download Media modal now shows the active `yt-dlp` version and includes an **Update yt-dlp** button that checks GitHub releases, verifies the SHA-256 checksum, and installs updates into a writable user folder so updates work even on read-only installs.

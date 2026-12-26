@@ -1951,6 +1951,9 @@ document.addEventListener("DOMContentLoaded", () => {
 // --- Convert Media Dialog (see modules/convertDialog.ts) ---
 document.addEventListener("DOMContentLoaded", () => {
     initConvertDialog(() => (currentIndex !== -1 && playlist[currentIndex] ? playlist[currentIndex].path : null));
+    if (typeof HardwareAcceleration.initHardwareAccelerationUI === "function") {
+        HardwareAcceleration.initHardwareAccelerationUI(hardwareAcceleration);
+    }
 });
 
 export {};

@@ -3,7 +3,6 @@ const { getCurrentTheme } = require('./modules/themes');
 const { autoUpdater } = require('electron-updater');
 const Store = require('electron-store');
 const store = new Store();
-const { BrowserWindow } = require('electron');
 const { setAsDefaultMediaPlayer } = require('./modules/fileAssociations');
 
 const PROJECT_URL = 'https://github.com/skonester/ffinflow';
@@ -288,32 +287,8 @@ const createMenuTemplate = (mainWindow, updateCheckState = { manual: false }) =>
                 }
             },
             {
-                label: 'Hardware Acceleration',
-                type: 'checkbox',
-                checked: store.get('hardwareAcceleration', true),
-                click: (menuItem) => {
-                    store.set('hardwareAcceleration', menuItem.checked);
-                    
-                    // Show dialog informing user about restart requirement
-                    askRendererDialog(mainWindow, {
-                        title: 'Restart Required',
-                        message: 'Hardware acceleration changes will take effect after restarting the application.',
-                        buttons: ['Restart Now', 'Later'],
-                        defaultId: 0,
-                        cancelId: 1
-                    }).then(result => {
-                        if (result.response === 0) {
-                            // Restart the app
-                            app.relaunch();
-                            app.exit();
-                        }
-                    });
-            
-                    // Still send the event to update UI elements if needed
-                    BrowserWindow.getAllWindows().forEach(win => {
-                        win.webContents.send('toggle-hardware-acceleration', menuItem.checked);
-                    });
-                }
+                label: 'Hardware Acceleration...',
+                click: () => mainWindow.webContents.send('menu-open-hw-accel')
             },
             {
                 label: 'Set as Default Player (Associate Media Files)',
