@@ -1,0 +1,18 @@
+ffinflow is licensed under the GNU General Public License, version 3 or later.
+The canonical license text is in ../LICENSE.
+Copyright (C) 2026 Skonester.
+
+The following portions include or are adapted from MIT-licensed code. Their
+copyright and permission notices are reproduced in LICENSE-MIT:
+
+- The original player GUI/frontend, adapted from Fury:
+  https://github.com/naveen-devang/Fury
+  Copyright (c) 2025 Naveen Devang.
+- The downloader engine in src/downloader/ and
+  src/modules/downloaderUI.ts, adapted from dlME:
+  https://github.com/YazeKT/dlME
+  Copyright (c) 2026 Kirsten Trimaley.
+- Parsium (parsium-media), used for release-name parsing in
+  src/media/release-name.ts:
+  https://github.com/NepiRaw/Parsium
+  Copyright (c) 2026 NepiRaw.

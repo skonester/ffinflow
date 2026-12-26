@@ -1,20 +1,3 @@
-This project (ffinflow) is licensed under the GNU General Public License v3
-(see LICENSE) as of version 1.4.9. The portions of the codebase listed below
-originated under the MIT License and remain available under those original
-terms, per the MIT License's own attribution requirement:
-
-- The original player GUI/frontend, adapted from Fury
-  (https://github.com/naveen-devang/Fury), created by Naveen Devang, prior
-  to ffinflow's transition to TypeScript.
-- The downloader engine (src/downloader/, src/modules/downloaderUI.ts),
-  adapted from dlME (https://github.com/YazeKT/dlME), created by
-  Kirsten Trimaley.
-
-The following MIT-licensed library is bundled unmodified with ffinflow:
-
-- Parsium (parsium-media, https://github.com/NepiRaw/Parsium), created by
-  NepiRaw, used for release-name parsing (src/media/release-name.ts).
-
 MIT License
 
 Copyright (c) 2026 NepiRaw

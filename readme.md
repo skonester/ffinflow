@@ -220,12 +220,8 @@ The unified [release workflow](.github/workflows/release.yml) builds the Windows
 
 GNU General Public License v3.0 (or later). See [LICENSE](LICENSE).
 
-Portions of the codebase remain available under their original MIT License —
-see [LICENSE-MIT](LICENSE-MIT) — including the original player GUI, adapted
-from [Fury](https://github.com/naveen-devang/Fury) (© Naveen Devang) prior to
-ffinflow's transition to TypeScript, and the downloader engine
-(`src/downloader/`, `src/modules/downloaderUI.ts`), adapted from
-[dlME](https://github.com/YazeKT/dlME) (© Kirsten Trimaley). The built-in
-downloader also bundles [yt-dlp](https://github.com/yt-dlp/yt-dlp) (Unlicense).
-Clean titles and subtitle matching for release-style filenames use
-[Parsium](https://github.com/NepiRaw/Parsium) (© NepiRaw, MIT).
+Portions of the codebase include MIT-licensed code. See
+[NOTICE](docs/NOTICE) for the contributor and source attributions and
+[LICENSE-MIT](docs/LICENSE-MIT) for the MIT copyright and permission notices.
+The built-in downloader also bundles
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) (Unlicense).
