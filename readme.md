@@ -92,6 +92,12 @@ Prepared files are saved **beside the original** as `<name>_FIXED.mp4`. If that 
 
 Open **File → Convert Media...** (Ctrl+Shift+V), pick a file and an output format, then press **Convert**. The file playing now is selected automatically.
 
+#### New in 1.5.7
+
+- **Built-in `yt-dlp` updater**: the Download Media modal now shows the active `yt-dlp` version and includes an **Update yt-dlp** button that checks GitHub releases, verifies the SHA-256 checksum, and installs updates into a writable user folder so updates work even on read-only installs.
+- **Updated `yt-dlp`**: bumped the bundled `yt-dlp` engine from `2026.11.23` to `2026.12.12`.
+- **Maintenance & dependency updates**: updated patch/minor dependencies (`electron`, `electron-log`, `electron-updater`, `mediainfo.js`, `@types/node`) and cleaned up minor TypeScript issues in the downloader modules.
+
 #### New in 1.5.6
 
 - **Keep original codecs (fast)**: two new output formats, MP4 and MKV, that change only the container and copy the video and audio untouched. A 2-hour 1080p HEVC movie takes seconds instead of the better part of an hour.

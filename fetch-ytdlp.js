@@ -5,8 +5,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const YTDLP_VERSION = '2026.11.23';
-const YTDLP_SHA256 = '622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c';
+const YTDLP_VERSION = '2026.12.12';
+const YTDLP_SHA256 = '4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6';
 const YTDLP_URL = `https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp.exe`;
 
 const destinationDir = path.join(__dirname, 'ytdlp-binaries');

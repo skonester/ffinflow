@@ -73,13 +73,15 @@ const YTDLP_PATH = app.isPackaged
     ? path.join(process.resourcesPath, 'ytdlp-binaries', `yt-dlp${EXE_SUFFIX}`)
     : path.join(__dirname, '..', 'ytdlp-binaries', `yt-dlp${EXE_SUFFIX}`);
 
+const YTDLP_UPDATE_PATH = path.join(app.getPath('userData'), 'ytdlp-binaries', `yt-dlp${EXE_SUFFIX}`);
+
 let downloadEngine: DownloadEngine | undefined;
 
 function initDownloader(window): void {
   const downloaderStore = new DownloaderStore();
   downloadEngine = new DownloadEngine(
     downloaderStore,
-    { ytDlpPath: YTDLP_PATH, ffmpegDir: path.dirname(FFMPEG_PATH), ffprobePath: FFPROBE_PATH },
+    { ytDlpPath: YTDLP_PATH, ytDlpUpdatePath: YTDLP_UPDATE_PATH, ffmpegDir: path.dirname(FFMPEG_PATH), ffprobePath: FFPROBE_PATH },
     (job) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('downloader:job-changed', job); },
     (entry) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('downloader:log', entry); }
   );

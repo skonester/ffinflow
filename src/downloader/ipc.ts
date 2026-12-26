@@ -6,6 +6,7 @@ import { assertLibraryPath, ensureDownloadFolders, libraryRoots, scanLibrary } f
 
 export function registerDownloaderIpc(window: BrowserWindow, store: DownloaderStore, engine: DownloadEngine): void {
   ipcMain.handle('downloader:app-info', async () => ({ engineVersion: await engine.version() }));
+  ipcMain.handle('downloader:update-engine', () => engine.updateEngine());
   ipcMain.handle('downloader:supported-sites', () => engine.supportedSites());
   ipcMain.handle('downloader:library', () => scanLibrary(store.getSettings().outputDirectory, store.listJobs(), store.getDownloadRoots()));
   ipcMain.handle('downloader:open-download-folder', async () => { const root = store.getSettings().outputDirectory; await ensureDownloadFolders(root); const error = await shell.openPath(root); if (error) throw new Error(error); });

@@ -119,3 +119,4 @@ export interface DownloadedFile { path: string; name: string; category: FileCate
 export interface FileLibrary { root: string; files: DownloadedFile[]; warnings: string[] }
 export interface SupportedSite { name: string; family: string; broken: boolean; type: 'Site' | 'Collection' | 'Live' | 'Search' | 'Generic' }
 export interface SupportedDirectory { version: string; sites: SupportedSite[] }
+export interface EngineUpdateResult { updated: boolean; previousVersion: string; version: string; message: string }

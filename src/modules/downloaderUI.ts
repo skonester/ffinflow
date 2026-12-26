@@ -6,7 +6,7 @@
 // renderer.ts) -- plain DOM created at runtime and styled with the app's
 // existing CSS variables -- so it needs no changes to index.html/styles.css
 // and the player's look is unchanged unless this panel is opened.
-const { ipcRenderer, shell } = require('electron');
+const { ipcRenderer } = require('electron');
 
 const QUALITY_OPTIONS = [
     { value: 'best', label: 'Best available' },
@@ -61,7 +61,6 @@ function formatDuration(seconds) {
     const s = Math.floor(seconds % 60);
     return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
 }
-function formatDate(iso) { try { return new Date(iso).toLocaleString(); } catch { return iso; } }
 
 function styled(tag, styles?, props?) {
     const el = document.createElement(tag);
@@ -101,9 +100,9 @@ function initDownloaderUI() {
     let settings = null;
     let latestAnalysis = null;
     const jobs = new Map();
-    let activeTab = 'download';
     let sitesLoaded = false;
     let allSites = [];
+    let engineVersion = '';
 
     // The launcher belongs to the player controls and shares their auto-hide behavior.
     const launcher = document.getElementById('download-media');
@@ -127,9 +126,63 @@ function initDownloaderUI() {
         padding: '16px 20px', borderBottom: '1px solid rgba(255, 255, 255, 0.08)'
     });
     const titleEl = styled('h2', { margin: '0', color: 'var(--primary-color, #ff6600)', fontSize: '17px' }, { innerText: 'Download Media' });
+    const headerActions = styled('div', { display: 'flex', alignItems: 'center', gap: '10px' });
+    const engineVersionBadge = styled('span', { fontSize: '11.5px', color: 'rgba(255, 255, 255, 0.5)', whiteSpace: 'nowrap' }, { innerText: 'yt-dlp' });
+    const updateEngineBtn = pillButton('Update yt-dlp');
     const closeBtn = pillButton('Close');
+    headerActions.appendChild(engineVersionBadge);
+    headerActions.appendChild(updateEngineBtn);
+    headerActions.appendChild(closeBtn);
     header.appendChild(titleEl);
-    header.appendChild(closeBtn);
+    header.appendChild(headerActions);
+
+    const engineStatusBar = styled('div', {
+        display: 'none', padding: '8px 20px', fontSize: '12px',
+        borderBottom: '1px solid rgba(255, 255, 255, 0.06)',
+        background: 'rgba(255, 255, 255, 0.03)', color: 'rgba(255, 255, 255, 0.8)'
+    });
+
+    function showEngineStatus(message, tone = 'info') {
+        engineStatusBar.innerText = message || '';
+        engineStatusBar.style.display = message ? 'block' : 'none';
+        engineStatusBar.style.color = tone === 'error' ? '#ff9b9b' : tone === 'success' ? '#8be0a4' : 'rgba(255, 255, 255, 0.8)';
+    }
+
+    async function refreshEngineVersion() {
+        try {
+            const info = await ipcRenderer.invoke('downloader:app-info');
+            if (info?.engineVersion) {
+                engineVersion = info.engineVersion;
+                engineVersionBadge.innerText = `yt-dlp ${engineVersion}`;
+                if (sitesLoaded) sitesVersionEl.innerText = `Engine ${engineVersion}`;
+            }
+        } catch { /* best effort */ }
+    }
+
+    updateEngineBtn.addEventListener('click', async () => {
+        updateEngineBtn.disabled = true;
+        updateEngineBtn.innerText = 'Updating...';
+        showEngineStatus('Checking for yt-dlp updates...');
+        try {
+            const result = await ipcRenderer.invoke('downloader:update-engine');
+            if (result?.version) {
+                engineVersion = result.version;
+                engineVersionBadge.innerText = `yt-dlp ${engineVersion}`;
+                sitesVersionEl.innerText = `Engine ${engineVersion}`;
+            }
+            if (result?.updated) {
+                sitesLoaded = false;
+                showEngineStatus(result.message || `Updated yt-dlp to ${engineVersion}.`, 'success');
+            } else {
+                showEngineStatus(result?.message || `yt-dlp is already up to date (${engineVersion}).`, 'success');
+            }
+        } catch (error) {
+            showEngineStatus(error instanceof Error ? error.message : 'Could not update yt-dlp.', 'error');
+        } finally {
+            updateEngineBtn.disabled = false;
+            updateEngineBtn.innerText = 'Update yt-dlp';
+        }
+    });
 
     const tabRow = styled('div', { display: 'flex', gap: '4px', padding: '10px 20px 0' });
     const tabs = {
@@ -148,13 +201,13 @@ function initDownloaderUI() {
 
     const body = styled('div', { flex: '1', overflowY: 'auto', padding: '16px 20px' });
     box.appendChild(header);
+    box.appendChild(engineStatusBar);
     box.appendChild(tabRow);
     box.appendChild(body);
     overlay.appendChild(box);
     document.body.appendChild(overlay);
 
     function setActiveTab(key) {
-        activeTab = key;
         Object.entries(tabs).forEach(([tabKey, el]) => {
             const on = tabKey === key;
             el.style.color = on ? 'var(--primary-color, #ff6600)' : 'rgba(255, 255, 255, 0.6)';
@@ -171,6 +224,7 @@ function initDownloaderUI() {
         overlay.style.display = 'flex';
         setActiveTab('download');
         if (!jobs.size) void refreshHistory();
+        if (!engineVersion) void refreshEngineVersion();
     }
     function closeModal() { overlay.style.display = 'none'; }
 

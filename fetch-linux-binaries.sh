@@ -11,8 +11,8 @@
 # Linux package.
 set -euo pipefail
 
-YTDLP_VERSION="2026.11.23"
-YTDLP_SHA256="249ddb058234276bc449b9cd9492aad9f133bda5923c61a9e39983ae114ef17d"
+YTDLP_VERSION="2026.12.12"
+YTDLP_SHA256="57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a"
 YTDLP_URL="https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_linux"
 
 FFMPEG_ASSET="ffmpeg-master-latest-linux64-gpl.tar.xz"

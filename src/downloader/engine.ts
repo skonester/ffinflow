@@ -1,11 +1,11 @@
 import { Notification, shell } from 'electron';
 import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { Readable } from 'node:stream';
-import type { AnalyzeRequest, DownloadLogEntry, EnqueueRequest, FormatInfo, JobProgress, JobRecord, MediaAnalysis, MediaEntry, SupportedDirectory } from './types';
+import type { AnalyzeRequest, DownloadLogEntry, EngineUpdateResult, EnqueueRequest, FormatInfo, JobRecord, MediaAnalysis, MediaEntry, SupportedDirectory } from './types';
 import { DownloaderStore } from './store';
 import { classifyEngineError, sanitizeEngineLog } from './errors';
 import { buildFormatArguments } from './format';
@@ -17,6 +17,7 @@ const execFileAsync = promisify(execFile);
 
 export interface DownloadEngineOptions {
   ytDlpPath: string;
+  ytDlpUpdatePath?: string;
   ffmpegDir: string;
   ffprobePath: string;
 }
@@ -25,13 +26,18 @@ export class DownloadEngine {
   private readonly running = new Map<string, ChildProcessByStdio<null, Readable, Readable>>();
   private readonly stopped = new Map<string, 'paused' | 'cancelled'>();
   private scheduling = false;
+  private updating = false;
+  private activeYtDlpPath: string;
+  private resolvedPathPromise?: Promise<string>;
 
   constructor(
     private readonly store: DownloaderStore,
     private readonly options: DownloadEngineOptions,
     private readonly notify: (job: JobRecord) => void,
     private readonly notifyLog?: (entry: DownloadLogEntry) => void
-  ) {}
+  ) {
+    this.activeYtDlpPath = options.ytDlpPath;
+  }
 
   hasActiveJobs(): boolean { return this.running.size > 0; }
 
@@ -43,9 +49,105 @@ export class DownloadEngine {
     }
   }
 
-  async version(): Promise<string> {
-    const { stdout } = await execFileAsync(this.options.ytDlpPath, ['--version'], { windowsHide: true, timeout: 20_000 });
+  private async getYtDlpPath(): Promise<string> {
+    if (!this.options.ytDlpUpdatePath) return this.options.ytDlpPath;
+    if (!this.resolvedPathPromise) {
+      this.resolvedPathPromise = (async () => {
+        const updatePath = this.options.ytDlpUpdatePath!;
+        if (!existsSync(updatePath)) return this.options.ytDlpPath;
+        try {
+          const [bundledVersion, updatedVersion] = await Promise.all([
+            this.readBinaryVersion(this.options.ytDlpPath),
+            this.readBinaryVersion(updatePath),
+          ]);
+          this.activeYtDlpPath = compareVersions(updatedVersion, bundledVersion) > 0
+            ? updatePath
+            : this.options.ytDlpPath;
+        } catch {
+          this.activeYtDlpPath = this.options.ytDlpPath;
+        }
+        return this.activeYtDlpPath;
+      })();
+    }
+    return this.resolvedPathPromise;
+  }
+
+  private async readBinaryVersion(binaryPath: string): Promise<string> {
+    const { stdout } = await execFileAsync(binaryPath, ['--version'], { windowsHide: true, timeout: 20_000 });
     return stdout.trim();
+  }
+
+  async version(): Promise<string> {
+    return this.readBinaryVersion(await this.getYtDlpPath());
+  }
+
+  async updateEngine(): Promise<EngineUpdateResult> {
+    if (this.updating) throw new Error('A yt-dlp update is already in progress.');
+    if (this.hasActiveJobs()) throw new Error('Pause or finish active downloads before updating yt-dlp.');
+    this.updating = true;
+    let tempPath: string | undefined;
+    try {
+      const currentVersion = await this.version();
+      const response = await fetch('https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest', {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ffinflow' },
+      });
+      if (!response.ok) throw new Error(`Failed to check for yt-dlp updates (HTTP ${response.status}).`);
+      const release = await response.json() as {
+        tag_name?: string;
+        assets?: Array<{ name?: string; browser_download_url?: string; digest?: string }>;
+      };
+      const latestVersion = (release.tag_name ?? '').trim();
+      if (!latestVersion) throw new Error('Could not determine the latest yt-dlp version.');
+      if (compareVersions(latestVersion, currentVersion) <= 0) {
+        this.log(undefined, 'info', `yt-dlp is already up to date (${currentVersion}).`);
+        return { updated: false, previousVersion: currentVersion, version: currentVersion, message: `yt-dlp is already up to date (${currentVersion}).` };
+      }
+
+      const assetName = platformYtDlpAssetName();
+      const asset = release.assets?.find((entry) => entry.name === assetName);
+      if (!asset?.browser_download_url) throw new Error(`No ${assetName} asset found in yt-dlp ${latestVersion}.`);
+
+      let expectedSha256 = asset.digest?.startsWith('sha256:') ? asset.digest.slice('sha256:'.length).toLowerCase() : undefined;
+      if (!expectedSha256) {
+        const sumsAsset = release.assets?.find((entry) => entry.name === 'SHA2-256SUMS');
+        if (!sumsAsset?.browser_download_url) throw new Error(`Missing SHA-256 checksums for yt-dlp ${latestVersion}.`);
+        const sumsRes = await fetch(sumsAsset.browser_download_url, { redirect: 'follow' });
+        if (!sumsRes.ok) throw new Error(`Failed to download yt-dlp checksums (HTTP ${sumsRes.status}).`);
+        const sumsText = await sumsRes.text();
+        expectedSha256 = parseSha256Sums(sumsText, assetName);
+      }
+      if (!expectedSha256) throw new Error(`Missing SHA-256 checksum for ${assetName} in yt-dlp ${latestVersion}.`);
+
+      this.log(undefined, 'info', `Downloading yt-dlp ${latestVersion}...`);
+      const binRes = await fetch(asset.browser_download_url, { redirect: 'follow' });
+      if (!binRes.ok) throw new Error(`Failed to download yt-dlp ${latestVersion} (HTTP ${binRes.status}).`);
+      const bytes = Buffer.from(await binRes.arrayBuffer());
+      const actualSha256 = createHash('sha256').update(bytes).digest('hex');
+      if (actualSha256 !== expectedSha256) {
+        throw new Error(`yt-dlp checksum mismatch for ${latestVersion}: expected ${expectedSha256}, received ${actualSha256}.`);
+      }
+
+      const targetPath = this.options.ytDlpUpdatePath ?? this.options.ytDlpPath;
+      mkdirSync(dirname(targetPath), { recursive: true });
+      tempPath = `${targetPath}.${randomUUID()}.tmp`;
+      writeFileSync(tempPath, bytes);
+      if (process.platform !== 'win32') chmodSync(tempPath, 0o755);
+
+      const verifiedVersion = await this.readBinaryVersion(tempPath);
+      renameSync(tempPath, targetPath);
+      tempPath = undefined;
+      this.activeYtDlpPath = targetPath;
+      this.resolvedPathPromise = Promise.resolve(targetPath);
+
+      const message = `Updated yt-dlp from ${currentVersion} to ${verifiedVersion}.`;
+      this.log(undefined, 'success', message);
+      return { updated: true, previousVersion: currentVersion, version: verifiedVersion, message };
+    } finally {
+      if (tempPath && existsSync(tempPath)) {
+        try { unlinkSync(tempPath); } catch { /* ignore cleanup errors */ }
+      }
+      this.updating = false;
+    }
   }
 
   async supportedSites(): Promise<SupportedDirectory> {
@@ -148,7 +250,8 @@ export class DownloadEngine {
       '--print', 'after_move:__FFINFLOW_FILE__%(filepath)s', '--ffmpeg-location', this.options.ffmpegDir,
       ...buildFormatArguments(job.options), job.sourceUrl
     ];
-    const child = spawn(this.options.ytDlpPath, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const ytDlpPath = await this.getYtDlpPath();
+    const child = spawn(ytDlpPath, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     this.running.set(job.id, child);
     let current = this.store.updateJob(job.id, { state: 'downloading', attempts: job.attempts + 1, errorCode: undefined, errorMessage: undefined, progress: { ...job.progress, phase: 'Starting' } });
     this.notify(current);
@@ -250,7 +353,8 @@ export class DownloadEngine {
 
   private async runCapture(args: string[], timeout: number): Promise<{ stdout: string; stderr: string }> {
     try {
-      const result = await execFileAsync(this.options.ytDlpPath, args, { windowsHide: true, timeout, maxBuffer: 64 * 1024 * 1024 });
+      const ytDlpPath = await this.getYtDlpPath();
+      const result = await execFileAsync(ytDlpPath, args, { windowsHide: true, timeout, maxBuffer: 64 * 1024 * 1024 });
       return { stdout: result.stdout, stderr: result.stderr };
     } catch (error) {
       const detail = error as Error & { stderr?: string };
@@ -316,6 +420,31 @@ export function recoverFinalOutputPath(reportedPath: string | undefined, outputD
       try { const stat = statSync(path); return stat.size > 0 && (mediaId ? path.includes(`[${mediaId}]`) : stat.mtimeMs >= startedAt - 10_000); } catch { return false; }
     })
     .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+}
+
+export function compareVersions(a: string, b: string): number {
+  const partsA = a.replace(/^v/i, '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const partsB = b.replace(/^v/i, '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (partsA[i] ?? 0) - (partsB[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function platformYtDlpAssetName(): string {
+  if (process.platform === 'win32') return 'yt-dlp.exe';
+  if (process.platform === 'darwin') return 'yt-dlp_macos';
+  return 'yt-dlp_linux';
+}
+
+function parseSha256Sums(text: string, assetName: string): string | undefined {
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.trim().match(/^([a-f0-9]{64})\s+\*?(.+)$/i);
+    if (match && match[2] === assetName) return match[1].toLowerCase();
+  }
+  return undefined;
 }
 
 class EngineRunError extends Error { constructor(readonly detail: string, message: string) { super(message); } }
