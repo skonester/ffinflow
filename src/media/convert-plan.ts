@@ -19,6 +19,9 @@ export interface ConvertProbe {
 }
 
 type VideoEncoder = "libx264" | "libsvtav1";
+/** H.264 encoders built into graphics hardware, in the order they are tried. */
+export const HARDWARE_ENCODERS = ["h264_nvenc", "h264_qsv", "h264_amf"] as const;
+export type HardwareEncoder = typeof HARDWARE_ENCODERS[number];
 type AudioEncoder = "aac" | "libopus" | "libmp3lame" | "pcm_s16le" | "libvorbis" | "flac";
 type SubtitleCodec = "copy" | "mov_text" | "srt";
 
@@ -69,6 +72,8 @@ export interface ConvertOptions {
   channels: "original" | "stereo" | "mono";
   sampleRate: "original" | "44100" | "48000";
   volumeDb: number;
+  /** Encode H.264 on the graphics card when it can: much faster, slightly larger files. */
+  hardware: boolean;
   /** Copy tracks that are already in the target codec instead of re-encoding them. */
   streamCopy: boolean;
 }
@@ -84,6 +89,7 @@ export const DEFAULT_CONVERT_OPTIONS: Readonly<ConvertOptions> = Object.freeze({
   channels: "original",
   sampleRate: "original",
   volumeDb: 0,
+  hardware: false,
   streamCopy: true,
 });
 
@@ -113,6 +119,7 @@ export function normalizeConvertOptions(input: unknown): ConvertOptions {
     sampleRate: pick("sampleRate"),
     removeAudio: raw.removeAudio === true,
     volumeDb: Number.isFinite(volume) ? Math.max(-20, Math.min(20, Math.round(volume))) : 0,
+    hardware: raw.hardware === true,
     streamCopy: raw.streamCopy === undefined ? DEFAULT_CONVERT_OPTIONS.streamCopy : raw.streamCopy === true,
   };
 }
@@ -179,13 +186,13 @@ function audioEncodeReason(spec: FormatSpec, options: ConvertOptions, s: Convert
   return s.codec_name === ENCODED_CODEC[spec.audio] ? undefined : "codec";
 }
 
-export function createConvertPlan(format: ConvertFormatId, probe: ConvertProbe, input: Partial<ConvertOptions> = {}, { forceEncode = false } = {}): ConvertPlan {
+export function createConvertPlan(format: ConvertFormatId, probe: ConvertProbe, input: Partial<ConvertOptions> = {}, { forceEncode = false, forceAudio = false } = {}): ConvertPlan {
   const spec: FormatSpec = CONVERT_FORMATS[format];
   const options = normalizeConvertOptions({ ...DEFAULT_CONVERT_OPTIONS, ...input });
   const videoStreams = probe.streams.filter(s => s.codec_type === "video" && !s.disposition?.attached_pic);
   const audioStreams = probe.streams.filter(s => s.codec_type === "audio");
   const audioTrack = (stream: ConvertStream) => {
-    const reason = forceEncode ? "forced" : audioEncodeReason(spec, options, stream);
+    const reason = forceEncode || forceAudio ? "forced" : audioEncodeReason(spec, options, stream);
     return reason ? { stream, codec: spec.audio, reason } : { stream, codec: "copy" as const };
   };
   const videoTrack = (stream: ConvertStream) => {
@@ -222,27 +229,73 @@ export function usesStreamCopy(plan: ConvertPlan): boolean {
   return plan.video.some(s => s.codec === "copy") || plan.audio.some(s => s.codec === "copy");
 }
 
+/** How one conversion attempt is run; see convertStages(). */
+export interface ConvertStage {
+  plan: ConvertPlan;
+  /** Leave out chapters and tags, and move negative timestamps to zero. */
+  clean?: boolean;
+  /** Shown to the user when this attempt is the one that worked. */
+  warning?: string;
+  /** Everything had to be re-encoded although some tracks could have been copied. */
+  fellBack?: boolean;
+}
+
+/**
+ * The attempts to make, in order. Containers can still reject a copied track, chapter or
+ * subtitle that looked compatible; each step gives up one more thing, so a bad subtitle
+ * no longer costs a full re-encode of the video.
+ */
+export function convertStages(format: ConvertFormatId, probe: ConvertProbe, input: Partial<ConvertOptions>): ConvertStage[] {
+  const plan = createConvertPlan(format, probe, input);
+  const withoutSubtitles = { ...plan, subtitles: [], attachments: false };
+  const noSubtitles = "The subtitles could not be stored in this format and were left out.";
+  if (!usesStreamCopy(plan)) {
+    return plan.subtitles.length ? [{ plan }, { plan: withoutSubtitles, clean: true, warning: noSubtitles }] : [{ plan }];
+  }
+  const stages: ConvertStage[] = [{ plan }, { plan, clean: true, warning: "Chapters and tags could not be stored and were left out." }];
+  if (plan.subtitles.length) stages.push({ plan: withoutSubtitles, clean: true, warning: noSubtitles });
+  if (plan.video.some(t => t.codec === "copy") && plan.audio.some(t => t.codec === "copy")) {
+    stages.push({ plan: createConvertPlan(format, probe, input, { forceAudio: true }), clean: true, warning: "The audio could not be copied and was re-encoded. The video was copied." });
+  }
+  stages.push({ plan: createConvertPlan(format, probe, input, { forceEncode: true }), clean: true, fellBack: true });
+  return stages;
+}
+
+const HARDWARE_QUALITY = { high: 19, standard: 24, small: 30 };
+
+function hardwareArgs(encoder: HardwareEncoder, i: number, options: ConvertOptions): string[] {
+  const q = String(HARDWARE_QUALITY[options.quality]);
+  if (encoder === "h264_nvenc") return [`-preset:v:${i}`, { fast: "p2", balanced: "p4", slow: "p6" }[options.speed], `-rc:v:${i}`, "vbr", `-cq:v:${i}`, q, `-b:v:${i}`, "0", `-pix_fmt:v:${i}`, "yuv420p"];
+  if (encoder === "h264_qsv") return [`-preset:v:${i}`, { fast: "veryfast", balanced: "medium", slow: "slow" }[options.speed], `-global_quality:v:${i}`, q, `-pix_fmt:v:${i}`, "nv12"];
+  return [`-quality:v:${i}`, { fast: "speed", balanced: "balanced", slow: "quality" }[options.speed], `-rc:v:${i}`, "cqp", `-qp_i:v:${i}`, q, `-qp_p:v:${i}`, q, `-pix_fmt:v:${i}`, "yuv420p"];
+}
+
 function scaleFilter(resolution: ConvertOptions["resolution"]): string | undefined {
   if (resolution === "original") return undefined;
   // Caps the short side (portrait-safe, evaluated after autorotation) and never upscales.
   return `scale=w='if(gt(iw,ih),-2,min(${resolution},iw))':h='if(gt(iw,ih),min(${resolution},ih),-2)'`;
 }
 
-export function buildConvertArgs(input: string, output: string, plan: ConvertPlan): string[] {
+export function buildConvertArgs(input: string, output: string, plan: ConvertPlan, { clean = false, hardware }: { clean?: boolean; hardware?: HardwareEncoder } = {}): string[] {
   const spec: FormatSpec = CONVERT_FORMATS[plan.format];
   const { options } = plan;
-  const args = ["-hide_banner", "-nostdin", "-v", "error", "-n", "-i", input];
+  const args = ["-hide_banner", "-nostdin", "-v", "error", "-n", "-fflags", "+genpts", "-i", input];
   for (const { stream } of [...plan.video, ...plan.audio, ...plan.subtitles]) args.push("-map", `0:${stream.index}`);
   if (plan.attachments) args.push("-map", "0:t?");
 
+  if (clean) args.push("-map_metadata", "-1", "-map_chapters", "-1", "-avoid_negative_ts", "make_zero");
+
   plan.video.forEach(({ codec, stream }, i) => {
-    args.push(`-c:v:${i}`, codec);
+    const encoder = codec === "libx264" && hardware ? hardware : codec;
+    args.push(`-c:v:${i}`, encoder);
     if (codec === "copy") {
       if (stream.codec_name === "hevc" && (spec.muxer === "mp4" || spec.muxer === "mov")) args.push(`-tag:v:${i}`, "hvc1");
       return;
     }
     const filters = [scaleFilter(options.resolution), "pad=ceil(iw/2)*2:ceil(ih/2)*2"].filter(Boolean).join(",");
-    if (codec === "libx264") {
+    if (encoder !== codec) {
+      args.push(...hardwareArgs(encoder as HardwareEncoder, i, options));
+    } else if (codec === "libx264") {
       args.push(`-preset:v:${i}`, X264_PRESET[options.speed], `-crf:v:${i}`, String(X264_CRF[options.quality]), `-pix_fmt:v:${i}`, "yuv420p");
     } else {
       args.push(`-preset:v:${i}`, String(SVTAV1_PRESET[options.speed]), `-crf:v:${i}`, String(SVTAV1_CRF[options.quality]));
@@ -266,8 +319,8 @@ export function buildConvertArgs(input: string, output: string, plan: ConvertPla
   });
 
   plan.subtitles.forEach(({ codec }, i) => args.push(`-c:s:${i}`, codec));
-  if (spec.muxer === "mp4" || spec.muxer === "mov") args.push("-movflags", "+faststart");
-  return [...args, "-progress", "pipe:1", "-nostats", "-f", spec.muxer, output];
+  if (spec.muxer === "mp4" || spec.muxer === "mov" || spec.muxer === "ipod") args.push("-movflags", "+faststart");
+  return [...args, "-max_muxing_queue_size", "4096", "-progress", "pipe:1", "-nostats", "-f", spec.muxer, output];
 }
 
 // --- Human-readable summary for the dialog ("what will happen and why") ---
@@ -305,6 +358,8 @@ export interface ConvertTrackSummary {
 }
 
 export interface ConvertSummary {
+  /** Whether the file has a picture; decides between video and audio output formats. */
+  hasVideo?: boolean;
   /** "copy": nothing re-encoded (fast); "partial": some tracks re-encoded; "encode": everything re-encoded. */
   speed: "copy" | "partial" | "encode";
   tracks: ConvertTrackSummary[];

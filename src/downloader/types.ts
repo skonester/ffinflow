@@ -1,6 +1,6 @@
 export type JobState = 'queued' | 'analyzing' | 'downloading' | 'postprocessing' | 'paused' | 'completed' | 'blocked' | 'cancelled';
 export type MediaKind = 'video' | 'audio';
-export type VideoContainer = 'auto' | 'mp4' | 'mkv' | 'webm';
+export type VideoContainer = 'auto' | 'mp4' | 'mp4-h264' | 'mkv' | 'webm';
 export type AudioContainer = 'best' | 'mp3' | 'm4a' | 'opus' | 'wav';
 
 export interface FormatInfo {

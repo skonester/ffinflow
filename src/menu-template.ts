@@ -1,8 +1,7 @@
 const { app, shell, ipcMain } = require('electron');
+const { randomUUID } = require('crypto');
 const { getCurrentTheme } = require('./modules/themes');
-const { autoUpdater } = require('electron-updater');
-const Store = require('electron-store');
-const store = new Store();
+const store = require('./modules/store');
 const { setAsDefaultMediaPlayer } = require('./modules/fileAssociations');
 
 const PROJECT_URL = 'https://github.com/skonester/ffinflow';
@@ -11,12 +10,26 @@ const PROJECT_URL = 'https://github.com/skonester/ffinflow';
 // OS message box, so Help menu popups match the app's own dark UI.
 function askRendererDialog(mainWindow, options) {
     return new Promise<{ response: number }>((resolve) => {
-        ipcMain.once('app-dialog-response', (_event, result) => resolve(result));
-        mainWindow.webContents.send('show-app-dialog', options);
+        // The id keeps an answer to one dialog from being taken as the answer to another.
+        const id = randomUUID();
+        const finish = (response) => {
+            ipcMain.off('app-dialog-response', onResponse);
+            mainWindow.off('closed', onClosed);
+            resolve({ response });
+        };
+        const onResponse = (_event, result) => { if (result?.id === id) finish(result.response); };
+        const onClosed = () => finish(-1);
+        ipcMain.on('app-dialog-response', onResponse);
+        mainWindow.once('closed', onClosed);
+        mainWindow.webContents.send('show-app-dialog', { ...options, id });
     });
 }
 
-const createMenuTemplate = (mainWindow, updateCheckState = { manual: false }) => [
+// Shown in the menu only. The page handles these keys (see shortcuts in renderer.ts), because it
+// knows whether the user is typing; registering them here as well would run every action twice.
+const shortcut = (accelerator) => ({ accelerator, registerAccelerator: false });
+
+const createMenuTemplate = (mainWindow, checkForUpdates) => [
     {
         label: 'File',
         submenu: [
@@ -59,7 +72,7 @@ const createMenuTemplate = (mainWindow, updateCheckState = { manual: false }) =>
         submenu: [
             {
                 label: 'Toggle Media Info',
-                accelerator: 'I',
+                ...shortcut('I'),
                 click: () => mainWindow.webContents.send('toggle-media-info')
             },
             { type: 'separator' },
@@ -67,13 +80,13 @@ const createMenuTemplate = (mainWindow, updateCheckState = { manual: false }) =>
                 label: 'Themes',
                 submenu: [
                     {
-                        label: 'Aurora Breeze (Default)',
+                        label: 'Aurora Breeze',
                         type: 'radio',
                         checked: getCurrentTheme() === 'auroraBreeze',
                         click: () => mainWindow.webContents.send('change-theme', 'auroraBreeze')
                     },
                     {
-                        label: 'Tokyo Night',
+                        label: 'Tokyo Night (Default)',
                         type: 'radio',
                         checked: getCurrentTheme() === 'tokyoNight',
                         click: () => mainWindow.webContents.send('change-theme', 'tokyoNight')
@@ -183,7 +196,7 @@ const createMenuTemplate = (mainWindow, updateCheckState = { manual: false }) =>
         submenu: [
             {
                 label: 'Play/Pause',
-                accelerator: 'Space',
+                ...shortcut('Space'),
                 click: () => mainWindow.webContents.send('menu-play-pause')
             },
             {
@@ -194,34 +207,34 @@ const createMenuTemplate = (mainWindow, updateCheckState = { manual: false }) =>
             { type: 'separator' },
             {
                 label: 'Previous',
-                accelerator: 'CmdOrCtrl+Left',
+                ...shortcut('CmdOrCtrl+Left'),
                 click: () => mainWindow.webContents.send('menu-previous')
             },
             {
                 label: 'Next',
-                accelerator: 'CmdOrCtrl+Right',
+                ...shortcut('CmdOrCtrl+Right'),
                 click: () => mainWindow.webContents.send('menu-next')
             },
             { type: 'separator' },
             {
                 label: 'Rewind 10 Seconds',
-                accelerator: 'Left',
+                ...shortcut('Left'),
                 click: () => mainWindow.webContents.send('menu-seek-relative', -10)
             },
             {
                 label: 'Fast Forward 10 Seconds',
-                accelerator: 'Right',
+                ...shortcut('Right'),
                 click: () => mainWindow.webContents.send('menu-seek-relative', 10)
             },
             { type: 'separator' },
             {
                 label: 'Shuffle',
-                accelerator: 'S',
+                ...shortcut('S'),
                 click: () => mainWindow.webContents.send('menu-toggle-shuffle')
             },
             {
                 label: 'Repeat',
-                accelerator: 'L',
+                ...shortcut('L'),
                 click: () => mainWindow.webContents.send('menu-toggle-repeat')
             },
             {
@@ -253,23 +266,23 @@ const createMenuTemplate = (mainWindow, updateCheckState = { manual: false }) =>
             { type: 'separator' },
             {
                 label: 'Mute',
-                accelerator: 'M',
+                ...shortcut('M'),
                 click: () => mainWindow.webContents.send('menu-toggle-mute')
             },
             {
                 label: 'Volume Up',
-                accelerator: 'Up',
+                ...shortcut('Up'),
                 click: () => mainWindow.webContents.send('menu-volume-relative', 0.1)
             },
             {
                 label: 'Volume Down',
-                accelerator: 'Down',
+                ...shortcut('Down'),
                 click: () => mainWindow.webContents.send('menu-volume-relative', -0.1)
             },
             { type: 'separator' },
             {
                 label: 'Toggle Fullscreen',
-                accelerator: 'F',
+                ...shortcut('F'),
                 click: () => mainWindow.webContents.send('menu-fullscreen')
             }
         ]
@@ -294,12 +307,20 @@ const createMenuTemplate = (mainWindow, updateCheckState = { manual: false }) =>
                 label: 'Set as Default Player (Associate Media Files)',
                 visible: process.platform === 'win32',
                 click: async () => {
-                    await setAsDefaultMediaPlayer();
+                    if (!await setAsDefaultMediaPlayer()) {
+                        askRendererDialog(mainWindow, {
+                            title: 'Default Media Player',
+                            message: 'ffinflow could not be registered for media files.',
+                            detail: 'Windows did not accept the change. You can still right-click a file, choose "Open with", and pick ffinflow.',
+                            buttons: ['OK']
+                        });
+                        return;
+                    }
                     shell.openExternal('ms-settings:defaultapps?registeredAppUser=ffinflow');
                     askRendererDialog(mainWindow, {
                         title: 'Default Media Player',
                         message: 'ffinflow is registered for all media formats!',
-                        detail: 'All video (.mp4, .mkv, .avi, .webm, .mov, etc.) and audio formats have been associated with ffinflow in the Windows registry.\n\nIn the Windows Settings window that just opened, click "Set default" at the top to finalize system defaults with one click.',
+                        detail: 'Windows leaves the last step to you: in the Settings window that just opened, choose "Set default" at the top, or pick ffinflow for each file type.',
                         buttons: ['OK']
                     });
                 }
@@ -309,7 +330,14 @@ const createMenuTemplate = (mainWindow, updateCheckState = { manual: false }) =>
                 click: () => {
                     askRendererDialog(mainWindow, {
                         title: 'Keyboard Shortcuts',
-                        message: 'Space: Play/Pause\nF: Toggle Fullscreen\nCtrl+O: Open Files\nCtrl+Shift+O: Open Folder\nCtrl+Left: Previous\nCtrl+Right: Next',
+                        message: [
+                            'Space: Play/Pause', 'Left / Right: Back / forward 10 seconds', '0-9: Jump to 0%-90%',
+                            'Up / Down: Volume', 'M: Mute', 'F: Fullscreen', 'S: Shuffle', 'L: Repeat',
+                            'I: Media info', 'T: Show or hide the playlist', '[ and ]: Subtitle delay, \\: Reset it',
+                            'Ctrl+Left / Ctrl+Right: Previous / next', 'Ctrl+.: Stop', 'Ctrl+0: Normal speed',
+                            'Ctrl+O: Open files', 'Ctrl+Shift+O: Open folder', 'Ctrl+Shift+C: Clear playlist',
+                            'Ctrl+Shift+V: Convert media', 'Ctrl+Shift+D: Download media'
+                        ].join('\n'),
                         buttons: ['OK']
                     });
                 }
@@ -317,9 +345,8 @@ const createMenuTemplate = (mainWindow, updateCheckState = { manual: false }) =>
             {
                 label: 'Check for Updates',
                 click: async () => {
-                    updateCheckState.manual = true;
                     try {
-                        await autoUpdater.checkForUpdatesAndNotify();
+                        await checkForUpdates();
                     } catch (error) {
                         console.error('Error checking for updates:', error);
                         const result = await askRendererDialog(mainWindow, {
@@ -334,8 +361,6 @@ const createMenuTemplate = (mainWindow, updateCheckState = { manual: false }) =>
                         if (result.response === 0) {
                             shell.openExternal(PROJECT_URL);
                         }
-                    } finally {
-                        updateCheckState.manual = false;
                     }
                 }
             },

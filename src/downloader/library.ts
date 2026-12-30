@@ -1,12 +1,15 @@
 import { mkdir, readdir, lstat, realpath } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { AUDIO_EXTENSIONS, VIDEO_EXTENSIONS } from '../media/extensions';
 import type { DownloadedFile, FileCategory, FileLibrary, JobRecord } from './types';
 
 export const categories: FileCategory[] = ['Audio', 'Video', 'Image', 'Application', 'Zip', 'Others'];
 const extensions: Record<string, FileCategory> = {};
-for (const [category, values] of Object.entries({ Audio: 'mp3 m4a aac opus ogg oga wav flac wma aiff alac', Video: 'mp4 webm mkv mov avi m4v flv wmv ts mpeg mpg', Image: 'jpg jpeg png webp gif bmp svg avif heic tiff ico', Application: 'exe msi msix appx apk dmg pkg appimage bat cmd ps1 vbs js lnk url scr com', Zip: 'zip 7z rar tar gz bz2 xz tgz zst' })) {
+for (const [category, values] of Object.entries({ Image: 'jpg jpeg png webp gif bmp svg avif heic tiff ico', Application: 'exe msi msix appx apk dmg pkg appimage bat cmd ps1 vbs js lnk url scr com', Zip: 'zip 7z rar tar gz bz2 xz tgz zst' })) {
   for (const extension of values.split(' ')) extensions[extension] = category as FileCategory;
 }
+for (const extension of [...AUDIO_EXTENSIONS, '.oga', '.aiff', '.alac']) extensions[extension.slice(1)] = 'Audio';
+for (const extension of VIDEO_EXTENSIONS) extensions[extension.slice(1)] = 'Video';
 export function categoryFor(path: string): FileCategory { return extensions[extname(path).slice(1).toLowerCase()] ?? 'Others'; }
 export function isWithin(root: string, path: string): boolean { const rel = relative(resolve(root), resolve(path)); return rel !== '' && rel !== '..' && !rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && !isAbsolute(rel); }
 export async function ensureDownloadFolders(root: string): Promise<void> { await Promise.all(categories.map((category) => mkdir(join(resolve(root), category), { recursive: true }))); }

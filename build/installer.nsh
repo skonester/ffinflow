@@ -34,7 +34,7 @@ Function FFinflowAssociationsPage
   ${NSD_CreateLabel} 0 0 100% 30u "Choose which file types open with ffinflow. Windows Default Apps still lets you change this per file type later; this only sets what ffinflow offers."
   Pop $0
 
-  ${NSD_CreateCheckbox} 0 38u 100% 22u "Video files (.mp4, .mkv, .avi, .webm, .mov, .flv, .3gp, .wmv, .ts, .m4v)"
+  ${NSD_CreateCheckbox} 0 38u 100% 22u "Video files (.mp4, .mkv, .avi, .webm, .mov, .flv, .3gp, .wmv, .ts, .m4v, .mpg, .mpeg, .ogv, .vob)"
   Pop $VideoAssocCheckbox
   ${NSD_SetState} $VideoAssocCheckbox $VideoAssocState
 

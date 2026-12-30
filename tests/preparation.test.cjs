@@ -5,8 +5,9 @@ const path = require('node:path');
 const os = require('node:os');
 const { fileURLToPath } = require('node:url');
 const { execFileSync } = require('node:child_process');
-const { createPreparationPlan, buildPreparationArgs } = require('../out/media/preparation-plan');
+const { createPreparationPlan, buildPreparationArgs, preparationStages } = require('../out/media/preparation-plan');
 const { MediaPreparationService, outputMatchesPlan, runProcess } = require('../out/media/preparation-service');
+const { MediaProbeService } = require('../out/media/probe-service');
 
 const v = (codec, index = 0) => ({ index, codec_type: 'video', codec_name: codec, width: 7680, height: 4320 });
 const a = (codec, index = 1, channels = 6) => ({ index, codec_type: 'audio', codec_name: codec, channels });
@@ -16,10 +17,12 @@ for (const [name, file, streams, kind, videoCodec, audioCodec] of [
   ['H264/E-AC3 keeps video', 'movie.mp4', [v('h264'), a('eac3')], 'audio', 'copy', 'flac'],
   ['unsupported video and audio both convert', 'movie.avi', [v('mpeg4'), a('ac3')], 'convert', 'libx264', 'aac'],
   ['native H264/AAC bypasses conversion', 'movie.mp4', [v('h264'), a('aac')], 'direct', 'copy', 'copy'],
-  ['compatible MKV remuxes', 'movie.mkv', [v('hevc'), a('aac')], 'remux', 'copy', 'copy'],
+  ['compatible MKV plays directly', 'movie.mkv', [v('hevc'), a('aac')], 'direct', 'copy', 'copy'],
+  ['iPhone MOV plays directly', 'DEX.MOV', [v('hevc'), a('aac')], 'direct', 'copy', 'copy'],
+  ['compatible TS remuxes', 'movie.ts', [v('hevc'), a('aac')], 'remux', 'copy', 'copy'],
   ['native VP8/Vorbis stays WebM', 'movie.webm', [v('vp8'), a('vorbis')], 'direct', 'copy', 'copy'],
-  ['VP8 cannot be copied to MP4', 'movie.mkv', [v('vp8'), a('vorbis')], 'convert', 'libx264', 'aac'],
-  ['Vorbis cannot be copied to MP4', 'movie.mkv', [v('h264'), a('vorbis')], 'audio', 'copy', 'flac'],
+  ['VP8 cannot be copied to MP4', 'movie.avi', [v('vp8'), a('vorbis')], 'convert', 'libx264', 'aac'],
+  ['Vorbis cannot be copied to MP4', 'movie.avi', [v('h264'), a('vorbis')], 'audio', 'copy', 'flac'],
   ['audio-only E-AC3 converts', 'sound.m4a', [a('eac3', 0, 2)], 'audio', undefined, 'flac'],
   ['PCM WAV bypasses conversion', 'sound.wav', [a('pcm_s24le', 0, 2)], 'direct', undefined, 'copy'],
 ]) {
@@ -42,12 +45,24 @@ test('all tracks are inspected and explicitly mapped; subtitles/cover art stay i
   assert.ok(!args.includes('hvc1'));
 });
 
-test('secondary unsupported video is converted and HEVC alone gets its tag', () => {
-  const plan = createPreparationPlan('movie.mp4', { streams: [v('hevc'), v('mpeg4', 1), a('aac', 2)] });
-  assert.equal(plan.kind, 'convert');
+test('a secondary video track neither decides the plan nor ends up in the copy', () => {
+  const streams = [v('hevc'), v('mpeg4', 1), a('aac', 2)];
+  assert.equal(createPreparationPlan('movie.mp4', { streams }).kind, 'direct');
+  const plan = createPreparationPlan('movie.mkv', { streams }, { repack: true });
+  assert.equal(plan.kind, 'remux');
   const args = buildPreparationArgs('input', 'output', plan);
   assert.equal(args[args.indexOf('-tag:v:0') + 1], 'hvc1');
-  assert.ok(!args.includes('-tag:v:1'));
+  assert.ok(!args.includes('0:1'));
+});
+
+test('forcing re-encodes a supported codec, and every ladder ends with a full encode', () => {
+  const probe = { streams: [v('hevc'), a('aac')] };
+  const forced = createPreparationPlan('movie.mp4', probe, { forceVideo: true });
+  assert.equal(forced.kind, 'convert');
+  assert.equal(forced.video[0].codec, 'libx264');
+  const stages = preparationStages(createPreparationPlan('movie.ts', probe));
+  assert.deepEqual(stages.map(s => s.name), ['planned', 'clean-timestamps', 'aac-audio', 'full-encode']);
+  assert.ok(stages.at(-1).plan.video.every(s => s.codec === 'libx264'));
 });
 
 test('empty probe fails; output validation catches missing tracks, channels and dimensions', () => {
@@ -74,6 +89,12 @@ const ffprobePath = process.env.FFINFLOW_FFPROBE || path.resolve('ffmpeg-binarie
 const exec = (binary, args) => runProcess(binary, args, new AbortController().signal, 120000);
 const probe = async file => JSON.parse(await exec(ffprobePath, ['-v', 'error', '-show_streams', '-of', 'json', file]));
 const videoHash = file => exec(ffmpegPath, ['-v', 'error', '-i', file, '-map', '0:v:0', '-c:v', 'copy', '-f', 'hash', '-hash', 'sha256', '-']);
+
+/** Reports unusable output for the first attempts, as a broken encode would. */
+function failFirstProbes(binary, failures) {
+  const real = new MediaProbeService(binary);
+  return { probe: async file => (file.endsWith('.tmp') && failures-- > 0 ? { streams: [] } : real.probe(file)), dispose() {} };
+}
 
 test('real E-AC3 conversion beside the original, channel/video preservation, reuse and recovery', async t => {
   await fs.access(ffmpegPath);
@@ -166,14 +187,34 @@ test('real E-AC3 conversion beside the original, channel/video preservation, reu
   await assert.rejects(service.prepare(empty), /empty/);
   const filesBeforeFailure = await fs.readdir(dir);
   const failing = new MediaPreparationService({ ffmpegPath: 'missing-encoder', ffprobePath });
-  await assert.rejects(failing.prepare(source), /ENOENT/);
+  await assert.rejects(failing.prepare(source, { force: true }), /ENOENT/);
   assert.deepEqual(await fs.readdir(dir), filesBeforeFailure);
 
   const readOnlySource = path.join(dir, 'read-only.mkv');
   await fs.copyFile(source, readOnlySource);
+  const realOpen = fs.open;
   const open = t.mock.method(fs, 'open', async () => { throw Object.assign(new Error('read-only filesystem'), { code: 'EROFS' }); });
   await assert.rejects(service.prepare(readOnlySource), /Cannot save the converted media beside the original.*folder is writable/);
+  const cacheDir = path.join(dir, 'cache');
+  open.mock.mockImplementation(async (file, ...rest) => {
+    if (path.dirname(file) === dir) throw Object.assign(new Error('read-only filesystem'), { code: 'EROFS' });
+    return realOpen(file, ...rest);
+  });
+  const withCache = new MediaPreparationService({ ffmpegPath, ffprobePath, cacheDir });
+  t.after(() => withCache.dispose());
+  const cachedCopy = fileURLToPath(await withCache.prepare(readOnlySource));
+  assert.equal(path.dirname(cachedCopy), cacheDir);
+  assert.equal(fileURLToPath(await withCache.prepare(readOnlySource)), cachedCopy);
   open.mock.restore();
+
+  // Something the first attempts cannot do still ends in a playable file.
+  const messages = [];
+  const flaky = path.join(dir, 'flaky.mkv');
+  await fs.copyFile(source, flaky);
+  const laddered = new MediaPreparationService({ ffmpegPath, ffprobePath, onRetry: message => messages.push(message), probes: failFirstProbes(ffprobePath, 2) });
+  t.after(() => laddered.dispose());
+  await laddered.prepare(flaky);
+  assert.equal(messages.length, 2);
   assert.ok((await fs.readdir(dir)).every(file => !file.includes('.tmp')));
 });
 

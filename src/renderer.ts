@@ -1,29 +1,23 @@
-const { ipcRenderer, shell, webUtils } = require("electron");
-const { parseFile } = require("music-metadata");
+const { ipcRenderer, webUtils } = require("electron");
 const path = require("path");
+const { randomUUID } = require("crypto");
 const { fileURLToPath, pathToFileURL } = require("url");
-const Store = require("electron-store");
-const store = new Store();
+const store = require("./modules/store");
 
 const { applyTheme, getCurrentTheme } = require("./modules/themes");
-const { formatTime, debounce } = require("./modules/utils");
+const { formatTime, debounce, escapeHtml, isEditableTarget, isModalOpen } = require("./modules/utils");
 const {
   INACTIVITY_TIMEOUT,
   MINIMUM_POSITION,
-  SEEK_UPDATE_INTERVAL,
   MIN_WINDOW_WIDTH,
-  MIN_WINDOW_HEIGHT,
   DOUBLE_CLICK_DELAY,
   supportedFormats,
-  mimeTypes,
 } = require("./modules/constants");
-const { openFiles, openFolder } = require("./modules/fileSystem");
+const { openFiles, openFolder, playNewFiles } = require("./modules/fileSystem");
 const {
   volumeSlider,
-  previousBtn,
-  nextBtn,
   playPauseBtn,
-  muteBtn,
+  setVolume,
   updateVolume,
   toggleMute,
   playPrevious,
@@ -36,23 +30,18 @@ const {
   hideControls,
   showControls,
 } = require("./modules/playerUI");
-const {
-  isFullscreenSupported,
-  handleFullscreenChange,
-  toggleFullscreen,
-} = require("./modules/fullscreenManager");
+const { toggleFullscreen } = require("./modules/fullscreenManager");
 const {
   showResumeDialog,
+  dismissResumeDialog,
   removeLastPosition,
   getLastPosition,
   saveLastPosition,
 } = require("./modules/playbackPosition");
 
-const HardwareAcceleration = require("./modules/hardwareAccelerations");
 const SubtitlesManager = require("./subtitles");
-const { initDownloaderUI } = require("./modules/downloaderUI");
-const { initConvertDialog } = require("./modules/convertDialog");
-const { describeRelease } = require("./media/release-name");
+const { describeRelease, findNextEpisode } = require("./media/release-name");
+const { isAudioFile } = require("./media/extensions");
 
 // Clean "Show - S01E02" style title from a scene/torrent filename, else the raw name.
 const fileDisplayTitle = (filePath) =>
@@ -68,22 +57,26 @@ let currentShuffleIndex = -1;
 let clickTimeout = null;
 let controlsTimeout;
 let isFullscreen = false;
-let seekTargetTime = null;
-let isSeekingSmooth = false;
-let lastSeekUpdate = 0;
 let isDragging = false;
 let animationFrame;
 let lastVolume = store.get("lastVolume", 0.5); // 50%
-let volumeChanged = false;
 let mediaErrorDialogOpen = false;
-let hardwareFallbackAttemptedPath = null;
-let preparedFallbackAttemptedPath = null;
 
-const rememberPlayback = store.get("rememberPlayback", true); // Default to true for existing users
+// The file the user opened and the file the <video> element plays are different things:
+// playback may use a prepared copy, but resume positions, subtitles, titles and media info
+// always belong to the original.
+let loadedSourcePath = null;
+let loadedPlaybackPath = null;
+// Goes up with every playFile() call. Work that finishes for an older request is dropped.
+let playRequestId = 0;
+// Set when this file cannot be helped by preparing it (again).
+let preparationExhausted = false;
+// The container has been replaced once; if that does not help, the codecs are the problem.
+let repackTried = false;
+let playlistRenderPending = false;
 
 document.addEventListener("DOMContentLoaded", () => {
   applyTheme(getCurrentTheme());
-  initDownloaderUI();
 });
 
 
@@ -100,10 +93,6 @@ const playlistPanel = document.getElementById("playlist-panel") as HTMLElement;
 const appContainer = document.querySelector(".app-container") as HTMLElement;
 const clearPlaylistBtn = document.getElementById("clear-playlist") as HTMLButtonElement;
 const togglePlaylistButton = document.getElementById("toggle-playlist") as HTMLButtonElement;
-let mediaInfoOverlay = null;
-let mediaInfoVisible = false;
-let currentMediaInfo = null;
-let mediaInfoRefreshTimer = null;
 
 // ==============================================================================
 // GLOBAL BINDINGS FOR COMMONJS COMPATIBILITY
@@ -128,27 +117,20 @@ let mediaInfoRefreshTimer = null;
 (window as any).debounce = debounce;
 (window as any).INACTIVITY_TIMEOUT = INACTIVITY_TIMEOUT;
 (window as any).MINIMUM_POSITION = MINIMUM_POSITION;
-(window as any).SEEK_UPDATE_INTERVAL = SEEK_UPDATE_INTERVAL;
 (window as any).MIN_WINDOW_WIDTH = MIN_WINDOW_WIDTH;
-(window as any).MIN_WINDOW_HEIGHT = MIN_WINDOW_HEIGHT;
 (window as any).DOUBLE_CLICK_DELAY = DOUBLE_CLICK_DELAY;
 (window as any).supportedFormats = supportedFormats;
-(window as any).mimeTypes = mimeTypes;
 (window as any).openFiles = openFiles;
 (window as any).openFolder = openFolder;
 (window as any).adjustForScreenSize = adjustForScreenSize;
 (window as any).updateWindowTitle = updateWindowTitle;
 (window as any).hideControls = hideControls;
 (window as any).showControls = showControls;
-(window as any).isFullscreenSupported = isFullscreenSupported;
-(window as any).handleFullscreenChange = handleFullscreenChange;
 (window as any).toggleFullscreen = toggleFullscreen;
 (window as any).showResumeDialog = showResumeDialog;
 (window as any).removeLastPosition = removeLastPosition;
 (window as any).getLastPosition = getLastPosition;
 (window as any).saveLastPosition = saveLastPosition;
-(window as any).HardwareAcceleration = HardwareAcceleration;
-(window as any).SubtitlesManager = SubtitlesManager;
 
 Object.defineProperty(window, 'playlist', { get: () => playlist, set: (val) => { playlist = val; } });
 Object.defineProperty(window, 'currentIndex', { get: () => currentIndex, set: (val) => { currentIndex = val; } });
@@ -160,16 +142,9 @@ Object.defineProperty(window, 'currentShuffleIndex', { get: () => currentShuffle
 Object.defineProperty(window, 'clickTimeout', { get: () => clickTimeout, set: (val) => { clickTimeout = val; } });
 Object.defineProperty(window, 'controlsTimeout', { get: () => controlsTimeout, set: (val) => { controlsTimeout = val; } });
 Object.defineProperty(window, 'isFullscreen', { get: () => isFullscreen, set: (val) => { isFullscreen = val; } });
-Object.defineProperty(window, 'seekTargetTime', { get: () => seekTargetTime, set: (val) => { seekTargetTime = val; } });
-Object.defineProperty(window, 'isSeekingSmooth', { get: () => isSeekingSmooth, set: (val) => { isSeekingSmooth = val; } });
-Object.defineProperty(window, 'lastSeekUpdate', { get: () => lastSeekUpdate, set: (val) => { lastSeekUpdate = val; } });
 Object.defineProperty(window, 'isDragging', { get: () => isDragging, set: (val) => { isDragging = val; } });
 Object.defineProperty(window, 'animationFrame', { get: () => animationFrame, set: (val) => { animationFrame = val; } });
 Object.defineProperty(window, 'lastVolume', { get: () => lastVolume, set: (val) => { lastVolume = val; } });
-Object.defineProperty(window, 'volumeChanged', { get: () => volumeChanged, set: (val) => { volumeChanged = val; } });
-Object.defineProperty(window, 'mediaErrorDialogOpen', { get: () => mediaErrorDialogOpen, set: (val) => { mediaErrorDialogOpen = val; } });
-Object.defineProperty(window, 'hardwareFallbackAttemptedPath', { get: () => hardwareFallbackAttemptedPath, set: (val) => { hardwareFallbackAttemptedPath = val; } });
-Object.defineProperty(window, 'preparedFallbackAttemptedPath', { get: () => preparedFallbackAttemptedPath, set: (val) => { preparedFallbackAttemptedPath = val; } });
 
 (window as any).playFile = playFile;
 (window as any).updatePlayPauseIcon = updatePlayPauseIcon;
@@ -202,164 +177,12 @@ function toMediaUrl(filePath) {
   return pathToFileURL(filePath).href;
 }
 
-function getStreamLabel(stream, fallback) {
-  const language = stream.language ? ` ${stream.language.toUpperCase()}` : "";
-  const title = stream.title ? ` - ${stream.title}` : "";
-  return `${fallback}${language}${title}`;
-}
-
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function formatBitrate(bitRate) {
-  const value = Number(bitRate);
-  if (!value) return "unknown bitrate";
-  if (value >= 1000000) return `${(value / 1000000).toFixed(1)} Mbps`;
-  return `${Math.round(value / 1000)} kbps`;
-}
-
-function formatFrameRate(frameRate) {
-  if (!frameRate || frameRate === "0/0") return "";
-  const [numerator, denominator] = frameRate.split("/").map(Number);
-  if (!numerator || !denominator) return frameRate;
-  return `${(numerator / denominator).toFixed(2)} fps`;
-}
-
-function formatDurationSeconds(duration) {
-  const value = Number(duration);
-  return Number.isFinite(value) ? formatTime(value) : "unknown";
-}
-
-function ensureMediaInfoOverlay() {
-  if (mediaInfoOverlay) return mediaInfoOverlay;
-
-  mediaInfoOverlay = document.createElement("div");
-  mediaInfoOverlay.id = "media-info-osd";
-  mediaInfoOverlay.setAttribute("aria-live", "polite");
-  mediaInfoOverlay.classList.add("hidden");
-  document.getElementById("player-container").appendChild(mediaInfoOverlay);
-
-  return mediaInfoOverlay;
-}
-
-function renderMediaInfoOverlay() {
-  const overlay = ensureMediaInfoOverlay();
-
-  if (!mediaInfoVisible) {
-    overlay.classList.add("hidden");
-    return;
-  }
-
-  overlay.classList.remove("hidden");
-
-  if (!currentMediaInfo) {
-    overlay.innerHTML = `
-      <div class="media-info-title">Media Info</div>
-      <div class="media-info-row">No stream information loaded.</div>
-    `;
-    return;
-  }
-
-  const fileName = currentIndex !== -1 && playlist[currentIndex]
-    ? path.basename(playlist[currentIndex].path)
-    : "Current media";
-  const release = currentIndex !== -1 && playlist[currentIndex]
-    ? describeRelease(playlist[currentIndex].path)
-    : null;
-  const releaseLine = release
-    ? [release.displayTitle, ...release.details].join("  |  ")
-    : "";
-  const video = currentMediaInfo.video?.[0];
-  const audio = currentMediaInfo.audio || [];
-  const subtitles = currentMediaInfo.subtitles || [];
-  const playbackState = mediaPlayer.paused ? "Paused" : "Playing";
-  const currentTime = `${formatTime(mediaPlayer.currentTime)} / ${formatTime(mediaPlayer.duration || 0)}`;
-
-  const videoLine = video
-    ? [
-        video.codec,
-        video.profile,
-        video.width && video.height ? `${video.width}x${video.height}` : "",
-        formatFrameRate(video.frameRate),
-        video.pixFmt,
-        formatBitrate(video.bitRate),
-      ].filter(Boolean).join("  |  ")
-    : "No video stream";
-
-  const audioLines = audio.length
-    ? audio.map((stream, index) => {
-        const label = escapeHtml(getStreamLabel(stream, `A${index + 1}`));
-        const details = [
-          stream.codec,
-          stream.channelLayout || (stream.channels ? `${stream.channels} ch` : ""),
-          stream.sampleRate ? `${stream.sampleRate} Hz` : "",
-          formatBitrate(stream.bitRate),
-        ].filter(Boolean).join("  |  ");
-        const safeDetails = escapeHtml(details);
-        return `<div class="media-info-row"><span>${label}</span><strong>${safeDetails}</strong></div>`;
-      }).join("")
-    : `<div class="media-info-row"><span>Audio</span><strong>No audio stream</strong></div>`;
-
-  const subtitleLines = subtitles.length
-    ? subtitles.map((stream, index) => {
-        const label = escapeHtml(getStreamLabel(stream, `S${index + 1}`));
-        return `<div class="media-info-chip">${label}: ${escapeHtml(stream.codec)}</div>`;
-      }).join("")
-    : `<div class="media-info-chip muted">No subtitle streams</div>`;
-
-  overlay.innerHTML = `
-    <div class="media-info-title">Media Info</div>
-    <div class="media-info-name">${escapeHtml(fileName)}</div>
-    <div class="media-info-grid">
-      ${releaseLine ? `<span>Release</span><strong>${escapeHtml(releaseLine)}</strong>` : ""}
-      <span>State</span><strong>${escapeHtml(playbackState)}  |  ${escapeHtml(currentTime)}</strong>
-      <span>Container</span><strong>${escapeHtml(currentMediaInfo.format?.longName || currentMediaInfo.format?.name || "unknown")}</strong>
-      <span>Duration</span><strong>${escapeHtml(formatDurationSeconds(currentMediaInfo.format?.duration))}</strong>
-      <span>Bitrate</span><strong>${escapeHtml(formatBitrate(currentMediaInfo.format?.bitRate))}</strong>
-      <span>Video</span><strong>${escapeHtml(videoLine)}</strong>
-    </div>
-    <div class="media-info-section">${audioLines}</div>
-    <div class="media-info-subtitles">${subtitleLines}</div>
-  `;
-}
-
-async function loadMediaInfo(filePath) {
-  currentMediaInfo = null;
-  renderMediaInfoOverlay();
-
-  try {
-    currentMediaInfo = await ipcRenderer.invoke("probe-media-info", filePath);
-  } catch (error) {
-    currentMediaInfo = {
-      format: { longName: "Probe failed", duration: mediaPlayer.duration },
-      video: [],
-      audio: [],
-      subtitles: [],
-      error: error.message,
-    };
-    console.warn("Unable to load media info:", error);
-  }
-
-  renderMediaInfoOverlay();
-}
+let mediaInfoOverlay = null;
 
 function toggleMediaInfoOverlay() {
-  mediaInfoVisible = !mediaInfoVisible;
-  renderMediaInfoOverlay();
-
-  if (mediaInfoVisible && currentIndex !== -1 && playlist[currentIndex]) {
-    loadMediaInfo(playlist[currentIndex].path);
-    mediaInfoRefreshTimer = setInterval(renderMediaInfoOverlay, 1000);
-  } else if (mediaInfoRefreshTimer) {
-    clearInterval(mediaInfoRefreshTimer);
-    mediaInfoRefreshTimer = null;
-  }
+  mediaInfoOverlay ??= require("./modules/mediaInfoOverlay")
+    .createMediaInfoOverlay(() => ({ sourcePath: loadedSourcePath, playbackPath: loadedPlaybackPath }));
+  mediaInfoOverlay.toggle();
 }
 
 function setPlaybackSpeed(speed) {
@@ -381,44 +204,47 @@ function setPlaybackSpeed(speed) {
   });
 }
 
-function seekRelative(seconds) {
-  if (!Number.isFinite(mediaPlayer.duration)) return;
-  mediaPlayer.currentTime = Math.max(
-    0,
-    Math.min(mediaPlayer.duration, mediaPlayer.currentTime + seconds),
-  );
+const hasDuration = () => Number.isFinite(mediaPlayer.duration) && mediaPlayer.duration > 0;
+
+function seekTo(seconds) {
+  if (!hasDuration()) return;
+  mediaPlayer.currentTime = Math.max(0, Math.min(mediaPlayer.duration, seconds));
   updateTimeDisplay();
 }
 
+function seekRelative(seconds) {
+  seekTo(mediaPlayer.currentTime + seconds);
+}
+
 function setVolumeRelative(delta) {
-  const nextVolume = Math.max(0, Math.min(1, mediaPlayer.volume + delta));
-  mediaPlayer.volume = nextVolume;
-  volumeSlider.value = nextVolume * 100;
-  volumeSlider.style.setProperty("--volume-percent", volumeSlider.value);
-  lastVolume = nextVolume;
-  store.set("lastVolume", lastVolume);
-  updateVolumeIcon(nextVolume);
+  setVolume(mediaPlayer.volume + delta);
 }
 
 function stopPlayback() {
   mediaPlayer.pause();
   mediaPlayer.currentTime = 0;
-  updatePlayPauseIcon(true);
   updateTimeDisplay();
 }
 
-function getActiveMediaPath() {
-  return currentIndex !== -1 && playlist[currentIndex]
-    ? playlist[currentIndex].path
-    : null;
+function saveCurrentPosition() {
+  if (loadedSourcePath && store.get("rememberPlayback", true)) {
+    saveLastPosition(loadedSourcePath, mediaPlayer.currentTime, mediaPlayer.duration);
+  }
 }
 
-function resetFailedMediaSource() {
-  mediaPlayer.pause();
-  mediaPlayer.innerHTML = "";
+/** Empties the player. The position is saved first, while it still belongs to the old file. */
+function unloadMedia() {
+  saveCurrentPosition();
+  clearInterval(savePositionInterval);
+  loadedSourcePath = null;
+  loadedPlaybackPath = null;
+  setCoverArt(null);
   mediaPlayer.removeAttribute("src");
   mediaPlayer.load();
   updatePlayPauseIcon(true);
+  timeDisplay.textContent = "00:00 / 00:00";
+  timeSlider.value = "0";
+  timeSlider.style.setProperty("--progress-percent", "0");
 }
 
 function showMediaPlaybackError(error) {
@@ -430,75 +256,82 @@ function showMediaPlaybackError(error) {
   mediaErrorDialogOpen = false;
 }
 
-async function retryWithPreparedFallback(filePath, originalError) {
-  if (!filePath || preparedFallbackAttemptedPath === filePath) return false;
+/** Resolves once seeking is possible; a seek before that is silently ignored. */
+function waitForMetadata() {
+  if (mediaPlayer.readyState >= HTMLMediaElement.HAVE_METADATA) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const events = ["loadedmetadata", "error", "emptied"];
+    const done = () => {
+      events.forEach((name) => mediaPlayer.removeEventListener(name, done));
+      resolve();
+    };
+    events.forEach((name) => mediaPlayer.addEventListener(name, done));
+  });
+}
 
-  preparedFallbackAttemptedPath = filePath;
+const isCancelled = (error) => /cancelled/i.test(error?.message ?? "");
 
+/**
+ * The file could not be played although its codecs looked fine. Asks for a copy with the same
+ * tracks repacked, or (`force`) with the video re-encoded for PCs that cannot decode it, such as
+ * HEVC without a hardware decoder.
+ * @returns whether the problem was dealt with, which includes the user moving on.
+ */
+async function playCopy(force) {
+  const requestId = playRequestId;
+  if (!loadedSourcePath || preparationExhausted) return false;
+  repackTried = true;
+  if (force) preparationExhausted = true;
+  const position = mediaPlayer.currentTime;
+  mediaPlayer.pause();
   try {
-    const preparedPath = toFileSystemPath(
-      await ipcRenderer.invoke("prepare-media-for-playback", filePath),
-    );
-
-    if (!preparedPath || preparedPath === filePath) {
-      return false;
-    }
-
-    mediaPlayer.innerHTML = "";
-    mediaPlayer.removeAttribute("src");
-    mediaPlayer.load();
-
-    const extension = path.extname(preparedPath).toLowerCase();
-    const mediaUrl = toMediaUrl(preparedPath);
-
-    if (mimeTypes[extension]) {
-      const source = document.createElement("source");
-      source.src = mediaUrl;
-      source.type = mimeTypes[extension];
-      mediaPlayer.appendChild(source);
-    } else {
-      mediaPlayer.src = mediaUrl;
-    }
-
-    mediaPlayer.src = mediaUrl;
-    await mediaPlayer.play();
-    updatePlayPauseIcon(false);
+    const prepared = toFileSystemPath(await ipcRenderer.invoke("prepare-media-for-playback", loadedSourcePath, force ? { force: true } : { repack: true }));
+    if (requestId !== playRequestId) return true;
+    loadedPlaybackPath = prepared;
+    mediaPlayer.src = toMediaUrl(prepared);
+    await waitForMetadata();
+    if (requestId !== playRequestId) return true;
+    if (position > 0) mediaPlayer.currentTime = position;
+    // While the resume question is open, its answer starts playback.
+    if (!document.querySelector(".resume-yes")) await mediaPlayer.play();
     return true;
   } catch (error) {
-    console.warn("Prepared playback fallback failed:", error || originalError);
+    if (requestId !== playRequestId) return true;
+    if (isCancelled(error)) {
+      unloadMedia();
+      return true;
+    }
+    console.warn("Prepared playback fallback failed:", error);
     return false;
   }
 }
 
-async function handleMediaPlaybackError(e) {
-  if (!mediaPlayer.hasAttribute("src")) return;
+async function handleMediaPlaybackError() {
+  const error = mediaPlayer.error;
+  if (!mediaPlayer.hasAttribute("src") || !error) return;
+  console.error("Media Player Error:", error.code, error.message);
 
-  const currentPath = getActiveMediaPath();
-  const error = e.target?.error || mediaPlayer.error;
-  console.error("Media Player Error:", error || e);
+  const undecodable = [MediaError.MEDIA_ERR_DECODE, MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED].includes(error.code as 3 | 4);
+  // Repacking takes seconds and re-encoding much longer, so that comes second. A prepared copy
+  // has already been repacked.
+  const isOriginal = loadedPlaybackPath === loadedSourcePath;
+  if (undecodable && isOriginal && !repackTried && await playCopy(false)) return;
+  if (undecodable && await playCopy(true)) return;
+  // The copy failed with an error of its own, which reports itself through this handler.
+  if (mediaPlayer.error && mediaPlayer.error !== error) return;
 
-  if (
-    currentPath &&
-    hardwareAcceleration.isEnabled() &&
-    hardwareFallbackAttemptedPath !== currentPath &&
-    error &&
-    (
-      error.code === MediaError.MEDIA_ERR_DECODE ||
-      error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
-    )
-  ) {
-    hardwareFallbackAttemptedPath = currentPath;
-    hardwareAcceleration.handleError(error, currentPath, (retryPath) => playFile(retryPath));
-    return;
-  }
-
-  if (await retryWithPreparedFallback(currentPath, error)) {
-    return;
-  }
-
-  resetFailedMediaSource();
+  unloadMedia();
   showMediaPlaybackError(error);
 }
+
+// When only the picture cannot be decoded, Chromium plays the sound and reports no error at all.
+mediaPlayer.addEventListener("loadedmetadata", async () => {
+  if (mediaPlayer.videoWidth || preparationExhausted || !loadedSourcePath || isAudioFile(loadedSourcePath)) return;
+  const requestId = playRequestId;
+  const info = await ipcRenderer.invoke("probe-media-info", loadedSourcePath).catch(() => null);
+  if (requestId !== playRequestId || !info?.video.some((stream) => !stream.disposition.attached_pic)) return;
+  if (!await playCopy(true) && requestId === playRequestId) mediaPlayer.play().catch(() => {});
+});
 
 document.addEventListener("DOMContentLoaded", () => {
   const speedToggle = document.getElementById("speed-toggle");
@@ -532,38 +365,21 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 });
 
-mediaPlayer.volume = lastVolume;
-volumeSlider.value = lastVolume * 100;
+setVolume(lastVolume, { remember: false });
 
 const timePreview = document.createElement("div");
 timePreview.className = "time-preview";
 timeSlider.parentElement.appendChild(timePreview);
 
-window.addEventListener("resize", () => {
-  1;
-  const width = Math.max(window.innerWidth, MIN_WINDOW_WIDTH);
-  const height = Math.max(window.innerHeight, MIN_WINDOW_HEIGHT);
-
-  // Enforce minimum width through CSS
-  appContainer.style.minWidth = `${MIN_WINDOW_WIDTH}px`;
-  playerSection.style.minWidth = `${MIN_WINDOW_WIDTH - 320}px`; // 320px is playlist panel width
-
-  if (width < MIN_WINDOW_WIDTH || height < MIN_WINDOW_HEIGHT) {
-    ipcRenderer.send("enforce-min-size", {
-      width: width,
-      height: height,
-    });
-  }
-});
-
 window.addEventListener("load", adjustForScreenSize);
 window.addEventListener("resize", adjustForScreenSize);
 
-togglePlaylistButton.addEventListener("click", () => {
+function togglePlaylistPanel() {
   playlistPanel.classList.toggle("hidden");
   togglePlaylistButton.classList.toggle("active");
   appContainer.classList.toggle("playlist-hidden");
-});
+}
+togglePlaylistButton.addEventListener("click", togglePlaylistPanel);
 
 mediaPlayer.addEventListener("click", (e) => {
   // Prevent text selection on double click
@@ -588,12 +404,7 @@ mediaPlayer.addEventListener("click", (e) => {
   }
 });
 
-const subtitlesManager = (window.subtitlesManager = new SubtitlesManager(
-  mediaPlayer,
-));
-const hardwareAcceleration = new HardwareAcceleration(mediaPlayer);
-
-volumeSlider.style.setProperty("--volume-percent", volumeSlider.value);
+const subtitlesManager = new SubtitlesManager(mediaPlayer);
 
 // Clear the timeout if the user moves away or starts dragging
 mediaPlayer.addEventListener("mouseleave", () => {
@@ -609,31 +420,12 @@ mediaPlayer.addEventListener("mousedown", (e) => {
   }
 });
 
-function toggleHardwareAcceleration(enabled) {
-  hardwareAcceleration.toggle(enabled);
-
-  // Reload current media to apply changes if something is playing
-  if (currentIndex !== -1 && playlist[currentIndex]) {
-    const currentTime = mediaPlayer.currentTime;
-    const wasPlaying = !mediaPlayer.paused;
-    const currentPath = playlist[currentIndex].path;
-
-    mediaPlayer.removeAttribute("src");
-    mediaPlayer.load();
-
-    mediaPlayer.src = toMediaUrl(currentPath);
-    mediaPlayer.currentTime = currentTime;
-    if (wasPlaying) {
-      mediaPlayer.play().catch(console.error);
-    }
-  }
-}
-
 // Load saved playlist
 const savedPlaylist = store.get("playlist", []);
 if (savedPlaylist.length > 0) {
   playlist = savedPlaylist.map((item) => ({
     ...item,
+    id: randomUUID(),
     path: toFileSystemPath(item.path),
   }));
   updatePlaylistUI();
@@ -645,63 +437,40 @@ function updateSliderProgress() {
   }
 
   animationFrame = requestAnimationFrame(() => {
-    if (!mediaPlayer.duration) return;
+    if (!hasDuration() || isDragging) return;
 
     const progress = (mediaPlayer.currentTime / mediaPlayer.duration) * 100;
     timeSlider.style.setProperty("--progress-percent", progress.toString());
 
-    const thumb = timeSlider.querySelector("::-webkit-slider-thumb") as HTMLElement;
-    if (thumb) {
-      thumb.style.transform = `translateX(${progress}%)`;
-    }
   });
 }
 
-function handleSliderInteraction(e) {
+function sliderTime(e) {
   const rect = timeSlider.getBoundingClientRect();
-  const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-  const targetTime = pos * mediaPlayer.duration;
-
-  if (!isNaN(targetTime)) {
-    timeDisplay.textContent = `${formatTime(targetTime)} / ${formatTime(mediaPlayer.duration)}`;
-    timeSlider.style.setProperty("--progress-percent", (pos * 100).toString());
-
-    seekTargetTime = targetTime;
-
-    if (!isSeekingSmooth) {
-      isSeekingSmooth = true;
-      smoothSeek();
-    }
-  }
+  if (!hasDuration() || rect.width <= 0) return null;
+  return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * mediaPlayer.duration;
 }
 
-function smoothSeek() {
-  if (!isSeekingSmooth || seekTargetTime === null) {
-    isSeekingSmooth = false;
-    return;
-  }
+let pendingSeek = null;
 
-  const now = performance.now();
-  if (now - lastSeekUpdate >= SEEK_UPDATE_INTERVAL) {
-    const currentTime = mediaPlayer.currentTime;
-    const timeDiff = seekTargetTime - currentTime;
+// At most one seek per frame while dragging; the last position always wins.
+function handleSliderInteraction(e) {
+  const target = sliderTime(e);
+  if (target === null) return;
+  timeDisplay.textContent = `${formatTime(target)} / ${formatTime(mediaPlayer.duration)}`;
+  timeSlider.style.setProperty("--progress-percent", ((target / mediaPlayer.duration) * 100).toString());
 
-    if (Math.abs(timeDiff) < 0.1) {
-      mediaPlayer.currentTime = seekTargetTime;
-      isSeekingSmooth = false;
-      seekTargetTime = null;
-      return;
-    }
-    const step = Math.sign(timeDiff) * Math.min(Math.abs(timeDiff), 1);
-    mediaPlayer.currentTime = currentTime + step;
-    lastSeekUpdate = now;
-  }
-
-  requestAnimationFrame(smoothSeek);
+  const scheduled = pendingSeek !== null;
+  pendingSeek = target;
+  if (scheduled) return;
+  requestAnimationFrame(() => {
+    if (pendingSeek !== null) mediaPlayer.currentTime = pendingSeek;
+    pendingSeek = null;
+  });
 }
 
 function updateTimeDisplay() {
-  if (!isNaN(mediaPlayer.duration)) {
+  if (hasDuration()) {
     timeSlider.max = mediaPlayer.duration.toString();
     timeSlider.value = mediaPlayer.currentTime.toString();
     timeDisplay.textContent = `${formatTime(mediaPlayer.currentTime)} / ${formatTime(mediaPlayer.duration)}`;
@@ -712,14 +481,6 @@ function updateTimeDisplay() {
 // Event Listeners
 shuffleBtn.addEventListener("click", toggleShuffle);
 loopBtn.addEventListener("click", toggleLoop);
-timeSlider.addEventListener("input", () => {
-  const time = parseFloat(timeSlider.value);
-  if (!isNaN(time)) {
-    mediaPlayer.currentTime = time;
-    updateSliderProgress();
-  }
-});
-
 loopBtn.style.opacity = isLooping ? "1" : "0.5";
 shuffleBtn.style.opacity = isShuffling ? "1" : "0.5";
 
@@ -730,79 +491,68 @@ mediaPlayer.addEventListener("timeupdate", () => {
   }
 });
 mediaPlayer.addEventListener("ended", handleMediaEnd);
-mediaPlayer.addEventListener("loadedmetadata", () => {
-  timeSlider.max = mediaPlayer.duration.toString();
-  updateTimeDisplay();
-
-  if (mediaPlayer.fastSeek) {
-    mediaPlayer.preload = "auto";
-  }
-});
+mediaPlayer.addEventListener("loadedmetadata", updateTimeDisplay);
+mediaPlayer.addEventListener("durationchange", updateTimeDisplay);
 timeSlider.addEventListener("mousedown", (e) => {
+  if (e.button !== 0) return;
   isDragging = true;
   handleSliderInteraction(e);
   document.body.style.cursor = "grabbing";
 });
 document.addEventListener("mouseup", () => {
-  if (isDragging) {
-    isDragging = false;
-    isSeekingSmooth = false;
-    seekTargetTime = null;
-    document.body.style.cursor = "";
-  }
+  if (!isDragging) return;
+  isDragging = false;
+  document.body.style.cursor = "";
 });
 document.addEventListener("mousemove", (e) => {
-  if (isDragging) {
-    handleSliderInteraction(e);
-  }
-  // Update preview
-  if (timeSlider.matches(":hover")) {
-    const rect = timeSlider.getBoundingClientRect();
-    const pos = (e.clientX - rect.left) / rect.width;
-    const previewTime = pos * mediaPlayer.duration;
-
-    if (!isNaN(previewTime)) {
-      timePreview.textContent = formatTime(previewTime);
-      timePreview.style.left = `${e.clientX}px`;
-      timePreview.classList.add("visible");
-    }
-  }
-
+  if (isDragging) handleSliderInteraction(e);
+  if (isDragging || e.target === timeSlider) updateTimePreview(e);
   showControls();
 });
 
-// Preview time on hover
-timeSlider.addEventListener("mousemove", (e) => {
-  const rect = timeSlider.getBoundingClientRect();
-  const pos = (e.clientX - rect.left) / rect.width;
-  const previewTime = pos * mediaPlayer.duration;
-
-  if (!isNaN(previewTime)) {
-    timePreview.textContent = formatTime(previewTime);
-    timePreview.style.left = `${e.clientX}px`;
-    timePreview.classList.add("visible");
-  }
-});
-
 timeSlider.addEventListener("mouseleave", () => {
-  timePreview.classList.remove("visible");
+  if (!isDragging) hideTimePreview();
 });
+document.addEventListener("mouseup", (e) => {
+  if (e.target !== timeSlider) hideTimePreview();
+});
+
+// Time under the pointer, with a small picture of that moment for videos.
+const previewImage = document.createElement("img");
+const previewLabel = document.createElement("span");
+previewImage.style.display = "none";
+timePreview.append(previewImage, previewLabel);
+let previewRequest = 0;
+
+const loadPreviewImage = debounce(async (sourcePath, seconds, request) => {
+  const image = await ipcRenderer.invoke("media:thumbnail", sourcePath, seconds).catch(() => null);
+  if (request !== previewRequest || !image) return;
+  previewImage.src = image;
+  previewImage.style.display = "block";
+}, 120);
+
+function updateTimePreview(e) {
+  const time = sliderTime(e);
+  if (time === null) return;
+  previewLabel.textContent = formatTime(time);
+  // The bubble is centered on the pointer; keep it inside the window.
+  const half = timePreview.offsetWidth / 2;
+  timePreview.style.left = `${Math.max(half, Math.min(window.innerWidth - half, e.clientX))}px`;
+  timePreview.style.top = `${timeSlider.getBoundingClientRect().top - 4}px`;
+  timePreview.classList.add("visible");
+  if (mediaPlayer.videoWidth && loadedSourcePath) loadPreviewImage(loadedSourcePath, time, ++previewRequest);
+}
+
+function hideTimePreview() {
+  previewRequest++;
+  timePreview.classList.remove("visible");
+  previewImage.style.display = "none";
+}
 
 fullscreenBtn.addEventListener("click", (e) => {
   e.preventDefault();
   e.stopPropagation();
 
-  if (!isFullscreenSupported()) {
-    console.warn("Fullscreen is not supported in this environment");
-    return;
-  }
-
-  toggleFullscreen();
-});
-
-mediaPlayer.addEventListener("dblclick", (e) => {
-  e.preventDefault();
-  e.stopPropagation();
   toggleFullscreen();
 });
 
@@ -867,314 +617,197 @@ function toggleLoop() {
   }
 }
 
-// Unused:
-// function changePlaybackSpeed() {
-//   mediaPlayer.playbackRate = parseFloat(playbackSpeedSelect.value);
-// }
+// Keyboard shortcuts. This is their only owner: the menu shows the same keys but does not
+// register them, otherwise every key would act twice and typing in a dialog would control playback.
+const shortcuts = {
+  Space: togglePlayPause,
+  ArrowLeft: () => seekRelative(-10),
+  ArrowRight: () => seekRelative(10),
+  ArrowUp: () => setVolumeRelative(0.1),
+  ArrowDown: () => setVolumeRelative(-0.1),
+  KeyM: toggleMute,
+  KeyF: toggleFullscreen,
+  KeyI: toggleMediaInfoOverlay,
+  KeyL: toggleLoop,
+  KeyS: toggleShuffle,
+  KeyT: togglePlaylistPanel,
+  BracketLeft: () => subtitlesManager.adjustSubtitleDelay(-0.1),
+  BracketRight: () => subtitlesManager.adjustSubtitleDelay(0.1),
+  Backslash: () => subtitlesManager.resetSubtitleDelay(),
+};
+const REPEATABLE = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "BracketLeft", "BracketRight"]);
 
-function updateVolumeIcon(volume) {
-  if (volume === 0) {
-    muteBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>`;
-  } else {
-    muteBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path></svg>`;
-  }
-}
-
-// Keyboard shortcuts
 document.addEventListener("keydown", (e) => {
-  if ((e.target as HTMLElement).tagName === "INPUT") return;
+  if (isEditableTarget(e.target) || isModalOpen()) return;
 
-  switch (e.code) {
-    case "Space":
-      e.preventDefault();
-      togglePlayPause();
-      break;
-    case "ArrowLeft":
-      if (e.ctrlKey) {
-        playPrevious();
-      } else {
-        mediaPlayer.currentTime = Math.max(0, mediaPlayer.currentTime - 10);
-      }
-      break;
-    case "ArrowRight":
-      if (e.ctrlKey) {
-        playNext();
-      } else {
-        mediaPlayer.currentTime = Math.min(
-          mediaPlayer.duration,
-          mediaPlayer.currentTime + 10,
-        );
-      }
-      break;
-    case "ArrowUp":
-      mediaPlayer.volume = Math.min(1, mediaPlayer.volume + 0.1);
-      volumeSlider.value = mediaPlayer.volume * 100;
-      volumeSlider.style.setProperty("--volume-percent", volumeSlider.value);
-      lastVolume = mediaPlayer.volume;
-      store.set("lastVolume", lastVolume);
-      volumeChanged = true; // Set this to true
-      if (mediaPlayer.volume === 0) {
-        muteBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>`;
-      } else {
-        muteBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path></svg>`;
-      }
-      break;
-    case "ArrowDown":
-      mediaPlayer.volume = Math.max(0, mediaPlayer.volume - 0.1);
-      volumeSlider.value = mediaPlayer.volume * 100;
-      volumeSlider.style.setProperty("--volume-percent", volumeSlider.value);
-      lastVolume = mediaPlayer.volume;
-      store.set("lastVolume", lastVolume);
-      volumeChanged = true; // Set this to true
-      if (mediaPlayer.volume === 0) {
-        muteBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>`;
-      } else {
-        muteBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path></svg>`;
-      }
-      break;
-    case "KeyM":
-      toggleMute();
-      volumeChanged = true;
-      break;
-    case "KeyF":
-      e.preventDefault();
-      toggleFullscreen();
-      break;
-    case "Escape":
-      if (isFullscreen) {
-        e.preventDefault();
-        toggleFullscreen();
-      }
-      break;
-    case "KeyI":
-      e.preventDefault();
-      toggleMediaInfoOverlay();
-      break;
-    case "KeyL":
-      toggleLoop();
-      break;
-    case "KeyS":
-      toggleShuffle();
-      break;
-    case "KeyT": // Toggle Playlist Panel
-      e.preventDefault();
-      playlistPanel.classList.toggle("hidden");
-      togglePlaylistButton.classList.toggle("active");
-      appContainer.classList.toggle("playlist-hidden");
-      break;
-    case "BracketLeft":
-      if (window.subtitlesManager) {
-        window.subtitlesManager.adjustSubtitleDelay(-0.1);
-      }
-      break;
-    case "BracketRight":
-      if (window.subtitlesManager) {
-        window.subtitlesManager.adjustSubtitleDelay(0.1);
-      }
-      break;
-    case "Backslash":
-      if (window.subtitlesManager) {
-        window.subtitlesManager.resetSubtitleDelay();
-      }
-      break;
-
-    // Add number keys for seeking (0-9 -> 0% - 90%)
-    case "Digit0":
-    case "Numpad0":
-      mediaPlayer.currentTime = 0;
-      break;
-    case "Digit1":
-    case "Numpad1":
-      mediaPlayer.currentTime = mediaPlayer.duration * 0.1;
-      break;
-    case "Digit2":
-    case "Numpad2":
-      mediaPlayer.currentTime = mediaPlayer.duration * 0.2;
-      break;
-    case "Digit3":
-    case "Numpad3":
-      mediaPlayer.currentTime = mediaPlayer.duration * 0.3;
-      break;
-    case "Digit4":
-    case "Numpad4":
-      mediaPlayer.currentTime = mediaPlayer.duration * 0.4;
-      break;
-    case "Digit5":
-    case "Numpad5":
-      mediaPlayer.currentTime = mediaPlayer.duration * 0.5;
-      break;
-    case "Digit6":
-    case "Numpad6":
-      mediaPlayer.currentTime = mediaPlayer.duration * 0.6;
-      break;
-    case "Digit7":
-    case "Numpad7":
-      mediaPlayer.currentTime = mediaPlayer.duration * 0.7;
-      break;
-    case "Digit8":
-    case "Numpad8":
-      mediaPlayer.currentTime = mediaPlayer.duration * 0.8;
-      break;
-    case "Digit9":
-    case "Numpad9":
-      mediaPlayer.currentTime = mediaPlayer.duration * 0.9;
-      break;
+  if (e.code === "Escape" && isFullscreen) {
+    e.preventDefault();
+    toggleFullscreen();
+    return;
   }
-
-  if (volumeChanged) {
-    volumeSlider.value = mediaPlayer.volume * 100;
-    volumeSlider.style.setProperty("--volume-percent", volumeSlider.value);
-    if (mediaPlayer.volume > 0) {
-      // Store last non-zero volume
-      lastVolume = mediaPlayer.volume;
-      store.set("lastVolume", lastVolume);
-    }
-    updateVolumeIcon(mediaPlayer.volume);
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.code === "ArrowLeft" || e.code === "ArrowRight")) {
+    e.preventDefault();
+    if (!e.repeat) (e.code === "ArrowLeft" ? playPrevious : playNext)();
+    return;
   }
+  // Other combinations belong to the menu (Ctrl+O, Ctrl+0...).
+  if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
 
-  // Update time display immediately after any seek action (Arrow keys, number keys)
-  if (
-    [
-      "ArrowLeft",
-      "ArrowRight",
-      "Digit0",
-      "Digit1",
-      "Digit2",
-      "Digit3",
-      "Digit4",
-      "Digit5",
-      "Digit6",
-      "Digit7",
-      "Digit8",
-      "Digit9",
-      "Numpad0",
-      "Numpad1",
-      "Numpad2",
-      "Numpad3",
-      "Numpad4",
-      "Numpad5",
-      "Numpad6",
-      "Numpad7",
-      "Numpad8",
-      "Numpad9",
-    ].includes(e.code)
-  ) {
-    updateTimeDisplay();
-  }
+  // Number keys jump to 0% - 90%.
+  const digit = /^(?:Digit|Numpad)(\d)$/.exec(e.code);
+  const action = digit ? () => seekTo(mediaPlayer.duration * Number(digit[1]) / 10) : shortcuts[e.code];
+  if (!action) return;
+  // Also stops Space from pressing a focused button and arrows from moving a focused slider.
+  e.preventDefault();
+  if (!e.repeat || REPEATABLE.has(e.code)) action();
 });
 
-async function addToPlaylist(filePath) {
+const savePlaylist = debounce(() => store.set("playlist", playlist), 500);
+
+/** Adds one file and returns its playlist entry. Duration and tags are read when its row is visible. */
+function addToPlaylist(filePath) {
   filePath = toFileSystemPath(filePath);
-
-  // Get basic file info immediately
-  const basicInfo = {
+  const item = {
+    id: randomUUID(),
     path: filePath,
-    metadata: {
-      title: fileDisplayTitle(filePath),
-      duration: 0,
-    },
+    metadata: { title: fileDisplayTitle(filePath), duration: 0 },
   };
-
-  const index = playlist.length;
-  playlist.push(basicInfo);
+  playlist.push(item);
+  if (isShuffling) {
+    // Somewhere in the part of the sequence that has not played yet.
+    const from = currentShuffleIndex + 1;
+    const position = from + Math.floor(Math.random() * (shuffledIndices.length - from + 1));
+    shuffledIndices.splice(position, 0, playlist.length - 1);
+  }
   updatePlaylistUI();
+  savePlaylist();
+  return item;
+}
 
-  // Create temporary video element for quick metadata
-  const temp = document.createElement("video");
-  temp.preload = "metadata";
+/** Runs a change that moves or removes entries, then points the shuffle order at the same files again. */
+function changePlaylist(change) {
+  const order = shuffledIndices.map((index) => playlist[index]);
+  change();
+  if (isShuffling) {
+    shuffledIndices = order.map((item) => playlist.indexOf(item)).filter((index) => index !== -1);
+    currentShuffleIndex = shuffledIndices.indexOf(currentIndex);
+  }
+  updatePlaylistUI();
+  savePlaylist();
+}
 
+// --- Playlist metadata: read only for rows on screen, two files at a time ---
+const metadataQueue = [];
+let metadataWorkers = 0;
+
+const rowObserver = new IntersectionObserver((rows) => {
+  for (const row of rows) {
+    if (!row.isIntersecting) continue;
+    rowObserver.unobserve(row.target);
+    const item = playlist.find(({ id }) => id === (row.target as HTMLElement).dataset.id);
+    if (item && !item.metadata.duration && !metadataQueue.includes(item)) metadataQueue.push(item);
+  }
+  while (metadataWorkers < 2 && metadataQueue.length) void readQueuedMetadata();
+}, { root: document.getElementById("playlist-panel"), rootMargin: "200px" });
+
+async function readQueuedMetadata() {
+  metadataWorkers++;
   try {
-    const metadataLoaded = new Promise((resolve, reject) => {
-      temp.onloadedmetadata = () => resolve(temp.duration);
-      temp.onerror = reject;
-      temp.src = toMediaUrl(filePath);
-    });
-
-    const duration = await metadataLoaded;
-    playlist[index].metadata.duration = duration;
-    updatePlaylistUI();
-    temp.remove();
-
-    // Load full metadata in background
-    parseFile(filePath)
-      .then((metadata) => {
-        playlist[index].metadata.title =
-          metadata.common.title || fileDisplayTitle(filePath);
-        playlist[index].metadata.artist =
-          metadata.common.artist || "Unknown Artist";
-        updatePlaylistUI();
-      })
-      .catch(() => {});
-  } catch (error) {
-    console.error("Error loading metadata:", error);
-    temp.remove();
+    for (let item = metadataQueue.shift(); item; item = metadataQueue.shift()) {
+      if (!playlist.includes(item)) continue;
+      const info = await ipcRenderer.invoke("probe-media-info", item.path).catch(() => null);
+      if (!info) continue;
+      item.metadata.duration = Number(info.format.duration) || 0;
+      if (isAudioFile(item.path)) {
+        item.metadata.title = info.format.title || item.metadata.title;
+        item.metadata.artist = info.format.artist || "Unknown Artist";
+      }
+      updatePlaylistRow(item);
+      savePlaylist();
+    }
+  } finally {
+    metadataWorkers--;
   }
 }
 
+const findRow = (item) => playlistElement.querySelector<HTMLElement>(`.playlist-item[data-id="${item.id}"]`);
+
+function updatePlaylistRow(item) {
+  const row = findRow(item);
+  if (!row) return;
+  row.querySelector(".title").textContent = item.metadata.title;
+  row.querySelector(".duration").textContent = formatTime(item.metadata.duration);
+  if (playlist[currentIndex] === item) updateWindowTitle();
+}
+
+/** Redraws the list once, however many changes were made in the same turn. */
 function updatePlaylistUI() {
-  playlistElement.innerHTML = "";
-
-  // Add container for playlist items
-  const playlistContainer = document.createElement("div");
-  playlistContainer.className = "playlist-container";
-
-  playlist.forEach((item, index) => {
-    const element = document.createElement("div");
-    element.className = `playlist-item ${index === currentIndex ? "active" : ""}`;
-    element.draggable = true;
-    element.dataset.index = index.toString();
-    element.innerHTML = `
-            <div class="playlist-item-content">
-                <span class="title" title="${escapeHtml(path.basename(item.path))}">${item.metadata.title}</span>
-                <div class="playlist-item-controls">
-                    <span class="duration">${formatTime(item.metadata.duration)}</span>
-                    <button class="remove-button">X</button>
-                </div>
-            </div>
-        `;
-
-    element.addEventListener("dragstart", handleDragStart);
-    element.addEventListener("dragend", handleDragEnd);
-    element
-      .querySelector(".playlist-item-content")
-      .addEventListener("click", (e) => {
-        if (!(e.target as HTMLElement).classList.contains("remove-button")) {
-          currentIndex = index;
-          playFile(item.path);
-        }
-      });
-
-    element.querySelector(".remove-button").addEventListener("click", (e) => {
-      e.stopPropagation();
-      removeFromPlaylist(index);
-    });
-
-    playlistContainer.appendChild(element);
+  if (playlistRenderPending) return;
+  playlistRenderPending = true;
+  queueMicrotask(() => {
+    playlistRenderPending = false;
+    renderPlaylist();
   });
+}
 
-  // Add bottom drop zone
+function renderPlaylist() {
+  rowObserver.disconnect();
+  const rows = document.createDocumentFragment();
+  playlist.forEach((item, index) => {
+    const row = document.createElement("div");
+    row.className = `playlist-item ${index === currentIndex ? "active" : ""}`;
+    row.draggable = true;
+    row.dataset.index = index.toString();
+    row.dataset.id = item.id;
+    row.innerHTML = `
+      <div class="playlist-item-content">
+        <span class="title" title="${escapeHtml(path.basename(item.path))}">${escapeHtml(item.metadata.title)}</span>
+        <div class="playlist-item-controls">
+          <span class="duration">${formatTime(item.metadata.duration)}</span>
+          <button class="remove-button">X</button>
+        </div>
+      </div>`;
+    rows.appendChild(row);
+  });
   const bottomDropZone = document.createElement("div");
   bottomDropZone.className = "bottom-drop-zone";
-  bottomDropZone.style.height = "50px";
-  playlistContainer.appendChild(bottomDropZone);
+  if (playlist.length) rows.appendChild(bottomDropZone);
+  playlistElement.replaceChildren(rows);
+  document.querySelector<HTMLElement>(".playlist-empty").style.display = playlist.length ? "none" : "";
 
-  playlistElement.appendChild(playlistContainer);
-
-  // Container-level drag events
-  playlistContainer.addEventListener("dragover", handleDragOver);
-  playlistContainer.addEventListener("drop", handleDrop);
+  playlistElement.querySelectorAll(".playlist-item").forEach((row, index) => {
+    if (!playlist[index].metadata.duration) rowObserver.observe(row);
+  });
 }
+
+playlistElement.addEventListener("click", (e) => {
+  const target = e.target as HTMLElement;
+  const row = target.closest<HTMLElement>(".playlist-item");
+  const index = playlist.findIndex(({ id }) => id === row?.dataset.id);
+  if (index === -1) return;
+  if (target.closest(".remove-button")) {
+    removeFromPlaylist(index);
+  } else {
+    currentIndex = index;
+    if (isShuffling) currentShuffleIndex = shuffledIndices.indexOf(index);
+    playFile(playlist[index].path);
+  }
+});
+playlistElement.addEventListener("dragstart", handleDragStart);
+playlistElement.addEventListener("dragend", handleDragEnd);
+playlistElement.addEventListener("dragover", handleDragOver);
+playlistElement.addEventListener("drop", handleDrop);
 
 let draggedElement = null;
 
 function handleDragStart(e) {
-  draggedElement = e.target;
+  draggedElement = e.target.closest(".playlist-item");
   draggedElement.classList.add("dragging");
   e.dataTransfer.effectAllowed = "move";
 }
 
-function handleDragEnd(e) {
-  draggedElement.classList.remove("dragging");
+function handleDragEnd() {
+  draggedElement?.classList.remove("dragging");
   draggedElement = null;
 
   // Remove all drag-over classes
@@ -1184,10 +817,10 @@ function handleDragEnd(e) {
 }
 
 function handleDragOver(e) {
+  // Files dragged in from outside are handled by the document.
+  if (!draggedElement) return;
   e.preventDefault();
   e.stopPropagation();
-
-  if (!draggedElement) return;
 
   const container = e.currentTarget;
   const items = [
@@ -1223,10 +856,10 @@ function handleDragOver(e) {
 }
 
 function handleDrop(e) {
+  // Files dragged in from outside are handled by the document.
+  if (!draggedElement) return;
   e.preventDefault();
   e.stopPropagation();
-
-  if (!draggedElement) return;
 
   const draggedIndex = parseInt(draggedElement.dataset.index);
   const container = e.currentTarget;
@@ -1257,112 +890,120 @@ function handleDrop(e) {
     }
   }
 
-  // Update playlist array
-  const [movedItem] = playlist.splice(draggedIndex, 1);
-  playlist.splice(
-    dropIndex > draggedIndex ? dropIndex - 1 : dropIndex,
-    0,
-    movedItem,
-  );
-
-  // Update currentIndex
-  if (currentIndex === draggedIndex) {
-    currentIndex = dropIndex > draggedIndex ? dropIndex - 1 : dropIndex;
-  } else if (draggedIndex < currentIndex && dropIndex > currentIndex) {
-    currentIndex--;
-  } else if (draggedIndex > currentIndex && dropIndex <= currentIndex) {
-    currentIndex++;
-  }
-
-  updatePlaylistUI();
-  store.set("playlist", playlist);
+  const current = playlist[currentIndex];
+  changePlaylist(() => {
+    const [movedItem] = playlist.splice(draggedIndex, 1);
+    playlist.splice(dropIndex > draggedIndex ? dropIndex - 1 : dropIndex, 0, movedItem);
+    if (current) currentIndex = playlist.indexOf(current);
+  });
 }
 
 async function playFile(filePath) {
-  filePath = toFileSystemPath(filePath);
+  const sourcePath = toFileSystemPath(filePath);
+  if (!sourcePath) return;
 
-  if (!filePath) {
-    console.warn("No file path provided to playFile");
-    return;
-  }
+  const requestId = ++playRequestId;
+  const isStale = () => requestId !== playRequestId;
 
-  // Pre-flight check and transcoding for unsupported video/audio streams (e.g. E-AC3)
-  try {
-    filePath = toFileSystemPath(await ipcRenderer.invoke("prepare-media-for-playback", filePath));
-  } catch (err) {
-    console.warn("Transcoding check failed, falling back to native file:", err);
-  }
-
-  mediaErrorDialogOpen = false;
-  preparedFallbackAttemptedPath = null;
-
-  const existingDialogs = document.querySelectorAll(".resume-dialog");
-  existingDialogs.forEach((dialog) => dialog.remove());
-
-  mediaPlayer.innerHTML = "";
-  mediaPlayer.removeAttribute("src");
-  mediaPlayer.load();
-
-  if (hardwareAcceleration.isEnabled()) {
-    hardwareAcceleration.addCodecSupport(filePath);
-  }
-
+  dismissResumeDialog();
+  hideUpNext();
+  unloadMedia();
+  subtitlesManager.clearSubtitles();
   updatePlaylistUI();
   updateWindowTitle();
-  loadMediaInfo(filePath);
+  loadedSourcePath = sourcePath;
+  preparationExhausted = false;
+  repackTried = false;
 
-  const extension = path.extname(filePath).toLowerCase();
-  const mediaUrl = toMediaUrl(filePath);
-
-  if (mimeTypes[extension]) {
-    const source = document.createElement("source");
-    source.src = mediaUrl;
-    source.type = mimeTypes[extension];
-    mediaPlayer.appendChild(source);
-  } else {
-    mediaPlayer.src = mediaUrl;
+  // Pre-flight check and conversion for unsupported video/audio streams (e.g. E-AC3)
+  let playbackPath = sourcePath;
+  try {
+    playbackPath = toFileSystemPath(await ipcRenderer.invoke("prepare-media-for-playback", sourcePath));
+  } catch (err) {
+    if (isStale()) return;
+    if (isCancelled(err)) {
+      unloadMedia();
+      return;
+    }
+    // Try the original as it is; every way of converting it has already failed.
+    preparationExhausted = true;
+    console.warn("Preparation failed, trying the original file:", err);
   }
+  if (isStale()) return;
 
-  mediaPlayer.src = mediaUrl;
+  loadedPlaybackPath = playbackPath;
+  mediaPlayer.src = toMediaUrl(playbackPath);
+  if (isAudioFile(sourcePath)) loadCoverArt(sourcePath);
+  subtitlesManager.detectSubtitles(sourcePath).catch((err) => console.warn("Error loading subtitles:", err));
 
-  // Detect and load subtitles for the new file
-  subtitlesManager.detectSubtitles(filePath).catch((err) => {
-    console.warn("Error loading subtitles:", err);
-  });
-
-  const shouldRememberPlayback = store.get("rememberPlayback", true);
-  const lastPosition = shouldRememberPlayback
-    ? getLastPosition(filePath)
-    : null;
-
+  const lastPosition = store.get("rememberPlayback", true) ? getLastPosition(sourcePath) : null;
   if (lastPosition && lastPosition.position > MINIMUM_POSITION) {
-    // Resume dialog
-    const shouldResume = await showResumeDialog(
-      filePath,
-      lastPosition.position,
-    );
-
+    const shouldResume = await showResumeDialog(sourcePath, lastPosition.position);
+    if (isStale() || shouldResume === null) return;
     if (shouldResume) {
+      await waitForMetadata();
+      if (isStale()) return;
       mediaPlayer.currentTime = lastPosition.position;
     } else {
-      mediaPlayer.currentTime = 0;
-      removeLastPosition(filePath);
+      removeLastPosition(sourcePath);
     }
-  } else {
-    mediaPlayer.currentTime = 0;
   }
 
   try {
     await mediaPlayer.play();
-    hardwareFallbackAttemptedPath = null;
-    updatePlayPauseIcon(false);
   } catch (error) {
+    // Media errors arrive through the "error" event; AbortError means something newer took over.
+    if (isStale() || error.name === "AbortError" || error.name === "NotSupportedError" || mediaPlayer.error) return;
     console.error("Error playing file:", error);
-    if (!mediaPlayer.error && error.name !== "AbortError") {
-      resetFailedMediaSource();
-      showMediaPlaybackError(error);
-    }
+    unloadMedia();
+    showMediaPlaybackError(error);
   }
+}
+
+// --- Album art ---
+let coverUrl = null;
+
+function setCoverArt(url) {
+  if (coverUrl) URL.revokeObjectURL(coverUrl);
+  coverUrl = url;
+  if (url) mediaPlayer.poster = url;
+  else mediaPlayer.removeAttribute("poster");
+}
+
+async function loadCoverArt(sourcePath) {
+  try {
+    // Loaded on first use: it costs about 65 ms, and only audio files need it.
+    const { parseFile, selectCover } = require("music-metadata");
+    const cover = selectCover((await parseFile(sourcePath, { duration: false })).common.picture);
+    if (cover && loadedSourcePath === sourcePath) setCoverArt(URL.createObjectURL(new Blob([cover.data], { type: cover.format })));
+  } catch (error) {
+    console.warn("Could not read album art:", error);
+  }
+}
+
+// --- Up next: offers the following episode when the playlist has ended ---
+let upNextPanel = null;
+
+function hideUpNext() {
+  upNextPanel?.remove();
+  upNextPanel = null;
+}
+
+async function offerNextEpisode(sourcePath) {
+  const requestId = playRequestId;
+  const next = await findNextEpisode(sourcePath).catch(() => null);
+  if (!next || requestId !== playRequestId || playlist.some((item) => item.path === next)) return;
+  hideUpNext();
+  upNextPanel = document.createElement("div");
+  upNextPanel.className = "up-next";
+  upNextPanel.innerHTML = `<div>Up next</div><strong>${escapeHtml(fileDisplayTitle(next))}</strong><div class="resume-buttons"><button data-play>Play</button><button>Not now</button></div>`;
+  upNextPanel.addEventListener("click", (e) => {
+    const button = (e.target as HTMLElement).closest("button");
+    if (!button) return;
+    hideUpNext();
+    if (button.hasAttribute("data-play")) playNewFiles([next]);
+  });
+  document.getElementById("player-container").appendChild(upNextPanel);
 }
 
 function updatePlayPauseIcon(isPaused) {
@@ -1375,103 +1016,32 @@ function updatePlayPauseIcon(isPaused) {
 
 let savePositionInterval;
 mediaPlayer.addEventListener("play", () => {
+  updatePlayPauseIcon(false);
+  hideUpNext();
+  showControls();
   // Save position every 5 seconds while playing
-  savePositionInterval = setInterval(() => {
-    if (currentIndex !== -1 && playlist[currentIndex]) {
-      saveLastPosition(
-        playlist[currentIndex].path,
-        mediaPlayer.currentTime,
-        mediaPlayer.duration,
-      );
-    }
-  }, 5000);
-});
-
-mediaPlayer.addEventListener("pause", () => {
   clearInterval(savePositionInterval);
-  // Save position immediately when paused
-  if (currentIndex !== -1 && playlist[currentIndex]) {
-    saveLastPosition(
-      playlist[currentIndex].path,
-      mediaPlayer.currentTime,
-      mediaPlayer.duration,
-    );
-  }
+  savePositionInterval = setInterval(saveCurrentPosition, 5000);
 });
 
-// Save position before window closes
-window.addEventListener("beforeunload", () => {
-  if (currentIndex !== -1 && playlist[currentIndex]) {
-    saveLastPosition(
-      playlist[currentIndex].path,
-      mediaPlayer.currentTime,
-      mediaPlayer.duration,
-    );
-  }
-  store.set("playlist", playlist);
-});
-
-// Clear last position when media ends normally
-mediaPlayer.addEventListener("ended", () => {
-  if (currentIndex !== -1 && playlist[currentIndex]) {
-    removeLastPosition(playlist[currentIndex].path);
-  }
-});
-
-// Add event listener for media player pause event
 mediaPlayer.addEventListener("pause", () => {
   updatePlayPauseIcon(true);
+  showControls();
+  clearInterval(savePositionInterval);
+  saveCurrentPosition();
 });
 
-// Add event listener for media player play event
-mediaPlayer.addEventListener("play", () => {
-  updatePlayPauseIcon(false);
+// Save before the window closes
+window.addEventListener("beforeunload", () => {
+  saveCurrentPosition();
+  store.set("lastVolume", lastVolume);
+  store.set("playlist", playlist);
 });
 
 mediaPlayer.addEventListener("wheel", (e) => {
   e.preventDefault();
-
-  const volumeChange = e.deltaY > 0 ? -0.05 : 0.05;
-  const newVolume = Math.max(0, Math.min(1, mediaPlayer.volume + volumeChange));
-
-  mediaPlayer.volume = newVolume;
-  volumeSlider.value = newVolume * 100;
-  volumeSlider.style.setProperty("--volume-percent", newVolume * 100);
-
-  lastVolume = newVolume;
-  // Save the new volume
-  store.set("lastVolume", newVolume);
-
-  // Update volume icon
-  if (newVolume === 0) {
-    muteBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>`;
-  } else {
-    muteBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path></svg>`;
-  }
+  setVolumeRelative(e.deltaY > 0 ? -0.05 : 0.05);
 });
-
-document.addEventListener("mousemove", () => {
-  if (isFullscreen) {
-    showControls();
-  }
-});
-
-// Prevent controls from hiding while interacting with them
-document
-  .getElementById("controls-overlay")
-  .addEventListener("mouseenter", () => {
-    clearTimeout(controlsTimeout);
-    showControls();
-  });
-
-document
-  .getElementById("controls-overlay")
-  .addEventListener("mouseleave", () => {
-    controlsTimeout = setTimeout(hideControls, INACTIVITY_TIMEOUT);
-  });
-
-document.addEventListener("fullscreenchange", handleFullscreenChange);
-document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
 
 function removeFromPlaylist(index) {
   if (index === currentIndex) {
@@ -1480,83 +1050,45 @@ function removeFromPlaylist(index) {
       return;
     }
     playNext();
-    if (currentIndex > index) {
-      currentIndex--;
-    }
-  } else if (index < currentIndex) {
-    currentIndex--;
   }
 
-  playlist.splice(index, 1);
-  updatePlaylistUI();
-  store.set("playlist", playlist);
+  changePlaylist(() => {
+    playlist.splice(index, 1);
+    if (currentIndex > index) currentIndex--;
+  });
 }
 
 function clearPlaylist() {
-  // Stop any currently playing media
-  mediaPlayer.pause();
-  // Clear the source to prevent memory leaks
-  mediaPlayer.removeAttribute("src");
-  mediaPlayer.load();
+  playRequestId++;
+  ipcRenderer.send("prepare:cancel");
+  dismissResumeDialog();
+  hideUpNext();
+  unloadMedia();
+  subtitlesManager.clearSubtitles();
 
-  // Reset all player state
   playlist = [];
   currentIndex = -1;
+  shuffledIndices = [];
+  currentShuffleIndex = -1;
 
-  // Update UI elements
   updatePlaylistUI();
   updateWindowTitle();
-  updatePlayPauseIcon(true);
-
-  // Clear the time display and slider
-  timeDisplay.textContent = "00:00 / 00:00";
-  timeSlider.value = "0";
-
-  // Save empty playlist to store
-  store.set("playlist", playlist);
+  savePlaylist();
 }
 
+// Looping a single file is done by the <video> element itself, which then never ends.
 function handleMediaEnd() {
-  // Remove last position when media ends normally
-  if (currentIndex !== -1 && playlist[currentIndex]) {
-    removeLastPosition(playlist[currentIndex].path);
-  }
+  const finishedPath = loadedSourcePath;
+  if (finishedPath) removeLastPosition(finishedPath);
 
-  if (isLoopingCurrent) {
-    // Single media loop - just play the current file again
-    mediaPlayer.play();
-  } else if (isLooping) {
-    // Playlist loop - continue with next file or return to start
-    if (isShuffling) {
-      playNext();
-    } else {
-      if (currentIndex < playlist.length - 1) {
-        playNext();
-      } else {
-        // At end of playlist, return to start
-        currentIndex = 0;
-        playFile(playlist[currentIndex].path);
-      }
-    }
-  } else if (playlist.length > 0) {
-    // No loop - normal playlist behavior
-    if (isShuffling) {
-      playNext();
-    } else {
-      if (currentIndex < playlist.length - 1) {
-        playNext();
-      } else {
-        // At the end of playlist and not looping - stop playback
-        mediaPlayer.pause();
-        updatePlayPauseIcon(true);
-        mediaPlayer.currentTime = 0;
-      }
-    }
-  } else {
-    // If playlist is empty, reset the player
-    mediaPlayer.pause();
-    updatePlayPauseIcon(true);
+  // Shuffle keeps going: playNext() starts a new sequence when one is finished.
+  if (playlist.length > 0 && (isLooping || isShuffling || currentIndex < playlist.length - 1)) {
+    playNext();
+    return;
   }
+  mediaPlayer.currentTime = 0;
+  updatePlayPauseIcon(true);
+  if (finishedPath) offerNextEpisode(finishedPath);
 }
 
 clearPlaylistBtn.addEventListener("click", () => {
@@ -1588,40 +1120,15 @@ ipcRenderer.on("toggle-media-info", toggleMediaInfoOverlay);
 ipcRenderer.on("toggle-remember-playback", (_, enabled) => {
   store.set("rememberPlayback", enabled);
 });
-ipcRenderer.on("toggle-hardware-acceleration", (_, enabled) => {
-  toggleHardwareAcceleration(enabled);
-  store.set("hardwareAcceleration", enabled);
-});
-ipcRenderer.on("file-opened", async (_, filePath) => {
-  // Clear playlist if it's empty or if it's a fresh start
-  if (playlist.length === 0 || currentIndex === -1) {
+// Files from Explorer, the command line or a second launch: play them, whatever is on now.
+ipcRenderer.on("files-opened", (_, filePaths) => {
+  if (!filePaths?.length) return;
+  // Nothing has played since launch, so the restored playlist is replaced.
+  if (currentIndex === -1) {
     playlist = [];
-    currentIndex = 0;
-    await addToPlaylist(filePath);
-    playFile(filePath);
-  } else {
-    // Add to existing playlist
-    await addToPlaylist(filePath);
-    // If nothing is playing, start playing the new file
-    if (mediaPlayer.paused) {
-      currentIndex = playlist.length - 1;
-      playFile(filePath);
-    }
+    shuffledIndices = [];
   }
-});
-
-// Initialize hardware acceleration state when player loads
-document.addEventListener("DOMContentLoaded", async () => {
-  // Check hardware support
-  const hasHardwareSupport = hardwareAcceleration.checkSupport();
-
-  // If no hardware support, force disable regardless of stored setting
-  if (!hasHardwareSupport) {
-    hardwareAcceleration.toggle(false);
-  } else {
-    // Initialize with current state
-    hardwareAcceleration.toggle(hardwareAcceleration.isEnabled());
-  }
+  playNewFiles(filePaths);
 });
 
 // Drag and drop support
@@ -1630,7 +1137,7 @@ document.addEventListener("dragover", (e) => {
   e.stopPropagation();
 });
 
-document.addEventListener("drop", async (e) => {
+document.addEventListener("drop", (e) => {
   e.preventDefault();
   e.stopPropagation();
 
@@ -1638,28 +1145,13 @@ document.addEventListener("drop", async (e) => {
     .map((file) => webUtils.getPathForFile(file))
     .filter((filePath) => filePath && supportedFormats.includes(path.extname(filePath).toLowerCase()));
 
-  const promises = filePaths.map((filePath) => addToPlaylist(filePath));
-
-  if (currentIndex === -1 && filePaths.length > 0) {
-    currentIndex = 0;
-    playFile(filePaths[0]);
-  }
-
-  // Save playlist after basic info is added
-  store.set("playlist", playlist);
-
-  // Wait for metadata in background
-  await Promise.allSettled(promises);
-  store.set("playlist", playlist); // Update with complete metadata
+  if (!filePaths.length) return;
+  if (currentIndex === -1) playNewFiles(filePaths);
+  else filePaths.forEach((filePath) => addToPlaylist(filePath));
 });
 
 // Error handling
 mediaPlayer.addEventListener("error", handleMediaPlaybackError);
-
-// Save playlist before window closes
-window.addEventListener("beforeunload", () => {
-  store.set("playlist", playlist);
-});
 
 // --- Start: Transcode Overlay Logic ---
 
@@ -1675,7 +1167,7 @@ document.addEventListener("DOMContentLoaded", () => {
         width: '100%',
         height: '100%',
         backgroundColor: 'rgba(0, 0, 0, 0.85)',
-        zIndex: '9999',
+        zIndex: '2000', // Above the controls, below dialogs
         display: 'none', // Hidden by default
         flexDirection: 'column',
         justifyContent: 'center',
@@ -1729,34 +1221,38 @@ document.addEventListener("DOMContentLoaded", () => {
     transcodeOverlay.appendChild(transcodeStatusText);
     transcodeOverlay.appendChild(progressBarContainer);
     
-    // Inject the overlay into the document body
-    document.body.appendChild(transcodeOverlay);
+    const cancelButton = document.createElement('button');
+    cancelButton.innerText = 'Cancel';
+    Object.assign(cancelButton.style, { marginTop: '20px', padding: '8px 20px' });
+    cancelButton.addEventListener('click', () => ipcRenderer.send('prepare:cancel'));
+    transcodeOverlay.appendChild(cancelButton);
+
+    // Only the player is covered, so another file can still be picked from the playlist
+    document.getElementById('player-container').appendChild(transcodeOverlay);
+
+    const showProgress = (percent) => {
+        transcodeProgressBar.style.width = `${percent}%`;
+        transcodePercentage.innerText = `${percent}%`;
+    };
 
     // 2. Set up the IPC listeners using the newly created elements
-    ipcRenderer.on('transcode-status', (event, status) => {
-        transcodeOverlay.style.display = 'flex';
+    let showTimer = null;
+    ipcRenderer.on('transcode-status', (_event, status) => {
         transcodeStatusText.innerText = status;
-        
-        if (status.includes("Optimizing audio")) {
-            // Reset the bar for the actual transcode phase
-            transcodeProgressBar.style.width = '0%';
-            transcodePercentage.innerText = '0%';
+        showProgress(0);
+        // Most files only need a quick check; do not flash the overlay for those.
+        if (transcodeOverlay.style.display === 'none' && !showTimer) {
+            showTimer = setTimeout(() => { transcodeOverlay.style.display = 'flex'; }, 400);
         }
     });
 
-    ipcRenderer.on('transcode-progress', (event, percent) => {
-        transcodeProgressBar.style.width = `${percent}%`;
-        transcodePercentage.innerText = `${percent}%`;
-    });
+    ipcRenderer.on('transcode-progress', (_event, percent) => showProgress(percent));
 
     ipcRenderer.on('transcode-complete', () => {
+        clearTimeout(showTimer);
+        showTimer = null;
         transcodeOverlay.style.display = 'none';
-        
-        // Reset back to zero for the next video
-        setTimeout(() => {
-            transcodeProgressBar.style.width = '0%';
-            transcodePercentage.innerText = '0%';
-        }, 500);
+        showProgress(0);
     });
 });
 
@@ -1801,7 +1297,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
     let hideTimeout = null;
 
-    ipcRenderer.on('update-message', (_event, message) => {
+    ipcRenderer.on('update-error', (_event, message) => showUpdateMessage(`Update failed: ${message}`, 8000));
+    ipcRenderer.on('update-message', (_event, message) => showUpdateMessage(message));
+
+    function showUpdateMessage(message, duration = 4000) {
         updateStatusText.innerText = message;
         updateStatusProgress.innerText = '';
         updateToast.style.display = 'flex';
@@ -1809,10 +1308,12 @@ document.addEventListener("DOMContentLoaded", () => {
         if (hideTimeout) clearTimeout(hideTimeout);
         hideTimeout = setTimeout(() => {
             updateToast.style.display = 'none';
-        }, 4000);
-    });
+        }, duration);
+    }
 
     ipcRenderer.on('update-progress', (_event, percent) => {
+        clearTimeout(hideTimeout);
+        if (percent >= 100) hideTimeout = setTimeout(() => { updateToast.style.display = 'none'; }, 4000);
         updateToast.style.display = 'flex';
         updateStatusProgress.innerText = `${Math.round(percent)}%`;
     });
@@ -1896,9 +1397,12 @@ document.addEventListener("DOMContentLoaded", () => {
     overlay.appendChild(box);
     document.body.appendChild(overlay);
 
+    let dialogId = null;
+
     function closeAppDialog(responseIndex) {
         overlay.style.display = 'none';
-        ipcRenderer.send('app-dialog-response', { response: responseIndex });
+        if (dialogId) ipcRenderer.send('app-dialog-response', { id: dialogId, response: responseIndex });
+        dialogId = null;
     }
 
     overlay.addEventListener('click', (e) => {
@@ -1914,6 +1418,9 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     ipcRenderer.on('show-app-dialog', (_event, options) => {
+        // Answer a dialog this one replaces, so nobody keeps waiting for it.
+        if (dialogId) closeAppDialog(-1);
+        dialogId = options.id;
         titleEl.innerText = options.title || '';
         titleEl.style.display = options.title ? '' : 'none';
         messageEl.innerText = options.message || '';
@@ -1948,12 +1455,28 @@ document.addEventListener("DOMContentLoaded", () => {
 
 // --- End: Themed App Dialog ---
 
-// --- Convert Media Dialog (see modules/convertDialog.ts) ---
-document.addEventListener("DOMContentLoaded", () => {
-    initConvertDialog(() => (currentIndex !== -1 && playlist[currentIndex] ? playlist[currentIndex].path : null));
-    if (typeof HardwareAcceleration.initHardwareAccelerationUI === "function") {
-        HardwareAcceleration.initHardwareAccelerationUI(hardwareAcceleration);
-    }
-});
+// --- Dialogs that are only loaded and built when first opened ---
+function lazyDialog(create) {
+  let dialog = null;
+  return () => (dialog ??= create()).open();
+}
+
+const openConvertDialog = lazyDialog(() =>
+  require("./modules/convertDialog").createConvertDialog(() => loadedSourcePath, (filePath) => playNewFiles([filePath])));
+const openDownloader = lazyDialog(() =>
+  require("./modules/downloaderUI").createDownloader({
+    play: (filePath) => playNewFiles([filePath]),
+    enqueue: (filePath) => addToPlaylist(filePath),
+  }));
+const openHardwareAcceleration = lazyDialog(() =>
+  require("./modules/hardwareAccelerations").createHardwareAccelerationDialog());
+
+ipcRenderer.on("menu-convert-file", openConvertDialog);
+ipcRenderer.on("menu-open-downloader", openDownloader);
+ipcRenderer.on("menu-open-hw-accel", openHardwareAcceleration);
+document.getElementById("download-media").addEventListener("click", openDownloader);
+
+// Every listener above exists now, so the main process can hand over files to open.
+document.addEventListener("DOMContentLoaded", () => ipcRenderer.send("renderer-ready"));
 
 export {};

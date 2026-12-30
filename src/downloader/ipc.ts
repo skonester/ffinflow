@@ -4,7 +4,7 @@ import { DownloaderStore } from './store';
 import { DownloadEngine } from './engine';
 import { assertLibraryPath, ensureDownloadFolders, libraryRoots, scanLibrary } from './library';
 
-export function registerDownloaderIpc(window: BrowserWindow, store: DownloaderStore, engine: DownloadEngine): void {
+export function registerDownloaderIpc(getWindow: () => BrowserWindow, store: DownloaderStore, engine: DownloadEngine): void {
   ipcMain.handle('downloader:app-info', async () => ({ engineVersion: await engine.version() }));
   ipcMain.handle('downloader:update-engine', () => engine.updateEngine());
   ipcMain.handle('downloader:supported-sites', () => engine.supportedSites());
@@ -17,7 +17,7 @@ export function registerDownloaderIpc(window: BrowserWindow, store: DownloaderSt
   ipcMain.handle('downloader:cancel', (_event, id: string) => engine.cancel(assertId(id)));
   ipcMain.handle('downloader:retry', (_event, id: string) => engine.retry(assertId(id)));
   ipcMain.handle('downloader:select-folder', async () => {
-    const result = await dialog.showOpenDialog(window, { properties: ['openDirectory', 'createDirectory'], defaultPath: store.getSettings().outputDirectory });
+    const result = await dialog.showOpenDialog(getWindow(), { properties: ['openDirectory', 'createDirectory'], defaultPath: store.getSettings().outputDirectory });
     return result.canceled ? null : result.filePaths[0];
   });
   ipcMain.handle('downloader:reveal', async (_event, path: string) => { const safe = await assertLibraryPath([...libraryRoots(store.getSettings().outputDirectory, store.listJobs()), ...store.getDownloadRoots()], path); shell.showItemInFolder(safe); });

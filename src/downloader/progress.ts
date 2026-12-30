@@ -13,6 +13,21 @@ export function parseProgress(line: string): JobProgress {
   };
 }
 
+const postProcessors: Record<string, string> = {
+  Merger: 'Joining video and audio',
+  VideoRemuxer: 'Changing container',
+  VideoConvertor: 'Re-encoding video',
+  ExtractAudio: 'Converting audio',
+  FixupM3u8: 'Repairing stream',
+  MoveFiles: 'Saving file'
+};
+
+/** Names the step yt-dlp just started, or undefined for steps too small to mention. */
+export function parsePostProcessing(line: string): string | undefined {
+  const [, status, name = ''] = line.split('|');
+  return status === 'started' ? postProcessors[name.trim()] : undefined;
+}
+
 function numberOrUndefined(value: unknown): number | undefined {
   const number = Number(value);
   return value !== '' && Number.isFinite(number) ? number : undefined;

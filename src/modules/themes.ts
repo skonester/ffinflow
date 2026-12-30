@@ -1,6 +1,5 @@
-﻿// themes.js
-const Store = require('electron-store');
-const store = new Store();
+// themes.js
+const store = require('./store');
 const DEFAULT_THEME = 'tokyoNight';
 
 const themes = {
@@ -314,8 +313,6 @@ const injectAdvancedCSS = (theme) => {
 
         #controls-overlay {
             background: linear-gradient(180deg, transparent 0%, var(--control-bg) 100%) !important;
-            backdrop-filter: blur(16px) saturate(160%) !important;
-            -webkit-backdrop-filter: blur(16px) saturate(160%) !important;
             border-top: 1px solid rgba(255, 255, 255, 0.08);
             box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.35);
         }
@@ -382,7 +379,6 @@ const injectAdvancedCSS = (theme) => {
         }
 
         .playlist-item {
-            backdrop-filter: blur(10px);
             transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
         }
 
@@ -438,6 +434,9 @@ const applyTheme = (themeName) => {
                 root.style.setProperty(`--${property.replace(/([A-Z])/g, '-$1').toLowerCase()}`, value);
             }
         });
+        // rgba() needs the channels separately
+        const hex = /^#([0-9a-f]{6})$/i.exec(theme.primaryColor);
+        if (hex) root.style.setProperty('--primary-color-rgb', [0, 2, 4].map((i) => parseInt(hex[1].slice(i, i + 2), 16)).join(', '));
         injectAdvancedCSS(theme);
     }
     store.set('selected-theme', themeName);

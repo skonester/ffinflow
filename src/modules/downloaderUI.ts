@@ -7,6 +7,8 @@
 // existing CSS variables -- so it needs no changes to index.html/styles.css
 // and the player's look is unchanged unless this panel is opened.
 const { ipcRenderer } = require('electron');
+const { isMediaFile } = require('../media/extensions');
+const { debounce } = require('./utils');
 
 const QUALITY_OPTIONS = [
     { value: 'best', label: 'Best available' },
@@ -19,7 +21,8 @@ const QUALITY_OPTIONS = [
     { value: '240', label: '240p' },
 ];
 const VIDEO_CONTAINER_OPTIONS = [
-    { value: 'mp4', label: 'MP4 (verified)' },
+    { value: 'mp4', label: 'MP4 (fast)' },
+    { value: 'mp4-h264', label: 'H.264 MP4 (re-encode, slow)' },
     { value: 'mkv', label: 'MKV' },
     { value: 'webm', label: 'WebM' },
     { value: 'auto', label: 'Auto (no re-mux)' },
@@ -62,6 +65,12 @@ function formatDuration(seconds) {
     return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
 }
 
+// Electron puts "Error invoking remote method 'x': Error: " in front of the real message.
+function errorText(error, fallback) {
+    const message = error instanceof Error ? error.message : '';
+    return message.replace(/^Error invoking remote method '[^']*': (?:\w*Error: )?/, '') || fallback;
+}
+
 function styled(tag, styles?, props?) {
     const el = document.createElement(tag);
     if (styles) Object.assign(el.style, styles);
@@ -96,16 +105,17 @@ function buildSelect(options) {
     return select;
 }
 
-function initDownloaderUI() {
+/**
+ * Builds the workspace and returns the function that opens it.
+ * @param player play(path) starts a file now, enqueue(path) adds it to the playlist.
+ */
+function createDownloader(player) {
     let settings = null;
     let latestAnalysis = null;
     const jobs = new Map();
     let sitesLoaded = false;
     let allSites = [];
     let engineVersion = '';
-
-    // The launcher belongs to the player controls and shares their auto-hide behavior.
-    const launcher = document.getElementById('download-media');
 
     // --- Modal shell ---
     const overlay = styled('div', {
@@ -177,7 +187,7 @@ function initDownloaderUI() {
                 showEngineStatus(result?.message || `yt-dlp is already up to date (${engineVersion}).`, 'success');
             }
         } catch (error) {
-            showEngineStatus(error instanceof Error ? error.message : 'Could not update yt-dlp.', 'error');
+            showEngineStatus(errorText(error, 'Could not update yt-dlp.'), 'error');
         } finally {
             updateEngineBtn.disabled = false;
             updateEngineBtn.innerText = 'Update yt-dlp';
@@ -188,7 +198,8 @@ function initDownloaderUI() {
     const tabs = {
         download: styled('button', {}, { innerText: 'Download' }),
         files: styled('button', {}, { innerText: 'Files' }),
-        sites: styled('button', {}, { innerText: 'Supported Sites' })
+        sites: styled('button', {}, { innerText: 'Supported Sites' }),
+        settings: styled('button', {}, { innerText: 'Settings & Log' })
     };
     Object.entries(tabs).forEach(([key, el]) => {
         Object.assign(el.style, {
@@ -216,6 +227,8 @@ function initDownloaderUI() {
         downloadPane.style.display = key === 'download' ? 'block' : 'none';
         filesPane.style.display = key === 'files' ? 'block' : 'none';
         sitesPane.style.display = key === 'sites' ? 'block' : 'none';
+        settingsPane.style.display = key === 'settings' ? 'block' : 'none';
+        if (key === 'settings') void loadSettings();
         if (key === 'files') void loadFiles();
         if (key === 'sites' && !sitesLoaded) void loadSites();
     }
@@ -229,12 +242,26 @@ function initDownloaderUI() {
     function closeModal() { overlay.style.display = 'none'; }
 
     closeBtn.addEventListener('click', closeModal);
-    launcher?.addEventListener('click', openModal);
     overlay.addEventListener('click', (event) => { if (event.target === overlay) closeModal(); });
     document.addEventListener('keydown', (event) => {
         if (overlay.style.display === 'flex' && event.key === 'Escape') closeModal();
     });
-    ipcRenderer.on('menu-open-downloader', openModal);
+
+    /** Runs an action in the main process and shows its error instead of dropping it. */
+    function act(channel, ...args) {
+        return ipcRenderer.invoke(channel, ...args).catch((error) => {
+            showEngineStatus(errorText(error, 'That did not work.'), 'error');
+        });
+    }
+
+    function playerButtons(filePath) {
+        if (!filePath || !isMediaFile(filePath)) return [];
+        const play = pillButton('Play', 'primary');
+        play.addEventListener('click', () => { closeModal(); player.play(filePath); });
+        const add = pillButton('Add to Playlist');
+        add.addEventListener('click', () => { player.enqueue(filePath); showEngineStatus('Added to the playlist.', 'success'); });
+        return [play, add];
+    }
 
     // ============================= Download tab =============================
     const downloadPane = styled('div', {});
@@ -282,7 +309,14 @@ function initDownloaderUI() {
     }, { innerText: 'Download', disabled: true });
     downloadBtn.style.opacity = '0.5';
 
-    const jobsHeader = styled('div', { fontSize: '13px', fontWeight: '600', margin: '4px 0 8px', color: 'rgba(255, 255, 255, 0.75)' }, { innerText: 'Downloads' });
+    const jobsHeader = styled('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '13px', fontWeight: '600', margin: '4px 0 8px', color: 'rgba(255, 255, 255, 0.75)' }, { innerText: 'Downloads' });
+    const clearHistoryBtn = pillButton('Clear finished');
+    clearHistoryBtn.addEventListener('click', async () => {
+        await act('downloader:clear-history');
+        jobs.clear();
+        await refreshHistory();
+    });
+    jobsHeader.appendChild(clearHistoryBtn);
     const jobsList = styled('div', { display: 'flex', flexDirection: 'column', gap: '8px' });
 
     downloadPane.appendChild(urlRow);
@@ -358,7 +392,7 @@ function initDownloaderUI() {
             const analysis = await ipcRenderer.invoke('downloader:analyze', { url });
             renderAnalysis(analysis);
         } catch (error) {
-            showAnalyzeMessage(error instanceof Error ? error.message : 'Could not analyze that URL.');
+            showAnalyzeMessage(errorText(error, 'Could not analyze that URL.'));
         } finally {
             analyzeBtn.disabled = false;
             analyzeBtn.innerText = 'Analyze';
@@ -384,7 +418,7 @@ function initDownloaderUI() {
             const created = await ipcRenderer.invoke('downloader:enqueue', { analysis: latestAnalysis, selectedEntryIds, options: currentOptions() });
             created.forEach((job) => upsertJob(job));
         } catch (error) {
-            showAnalyzeMessage(error instanceof Error ? error.message : 'Could not queue that download.');
+            showAnalyzeMessage(errorText(error, 'Could not queue that download.'));
         }
     });
 
@@ -392,21 +426,22 @@ function initDownloaderUI() {
         const row = styled('div', { display: 'flex', gap: '6px' });
         const add = (label, handler, variant?) => { const btn = pillButton(label, variant); btn.addEventListener('click', handler); row.appendChild(btn); };
         if (job.state === 'downloading' || job.state === 'analyzing' || job.state === 'postprocessing') {
-            add('Pause', () => ipcRenderer.invoke('downloader:pause', job.id));
-            add('Cancel', () => ipcRenderer.invoke('downloader:cancel', job.id), 'danger');
+            add('Pause', () => act('downloader:pause', job.id));
+            add('Cancel', () => act('downloader:cancel', job.id), 'danger');
         } else if (job.state === 'queued') {
-            add('Pause', () => ipcRenderer.invoke('downloader:pause', job.id));
+            add('Pause', () => act('downloader:pause', job.id));
         } else if (job.state === 'paused') {
-            add('Resume', () => ipcRenderer.invoke('downloader:resume', job.id), 'primary');
-            add('Cancel', () => ipcRenderer.invoke('downloader:cancel', job.id), 'danger');
+            add('Resume', () => act('downloader:resume', job.id), 'primary');
+            add('Cancel', () => act('downloader:cancel', job.id), 'danger');
         } else if (job.state === 'blocked') {
-            add('Retry', () => ipcRenderer.invoke('downloader:retry', job.id), 'primary');
+            add('Retry', () => act('downloader:retry', job.id), 'primary');
         } else if (job.state === 'completed') {
-            add('Open', () => ipcRenderer.invoke('downloader:open', job.outputPath));
-            add('Reveal', () => ipcRenderer.invoke('downloader:reveal', job.outputPath));
+            row.append(...playerButtons(job.outputPath));
+            if (!isMediaFile(job.outputPath || '')) add('Open', () => act('downloader:open', job.outputPath));
+            add('Reveal', () => act('downloader:reveal', job.outputPath));
         }
         if (['completed', 'cancelled'].includes(job.state)) {
-            add('Remove', () => ipcRenderer.invoke('downloader:remove-history', job.id).then(() => { jobs.delete(job.id); renderJobs(); }));
+            add('Remove', () => ipcRenderer.invoke('downloader:remove-history', job.id).then(() => { jobs.delete(job.id); renderJobs(); }, (error) => showEngineStatus(errorText(error, 'Could not remove it.'), 'error')));
         }
         return row;
     }
@@ -477,6 +512,7 @@ function initDownloaderUI() {
             filesList.appendChild(styled('div', { fontSize: '12px', color: 'rgba(255, 255, 255, 0.4)' }, { innerText: 'No files found.' }));
             return;
         }
+        if (matches.length > 500) filesList.appendChild(styled('div', { fontSize: '11px', color: 'rgba(255, 255, 255, 0.4)' }, { innerText: `Showing 500 of ${matches.length}. Search to narrow.` }));
         matches.slice(0, 500).forEach((file) => {
             const row = styled('div', { display: 'flex', alignItems: 'center', gap: '10px', padding: '6px 8px', borderRadius: '5px', background: 'rgba(255, 255, 255, 0.03)' });
             row.appendChild(styled('div', { flex: '1', fontSize: '12.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, { innerText: file.name }));
@@ -484,10 +520,11 @@ function initDownloaderUI() {
             row.appendChild(styled('div', { fontSize: '11px', color: 'rgba(255, 255, 255, 0.45)', width: '70px' }, { innerText: formatBytes(file.size) }));
             if (!file.missing) {
                 const openBtn = pillButton('Open');
-                openBtn.addEventListener('click', () => ipcRenderer.invoke('downloader:open', file.path));
+                openBtn.addEventListener('click', () => act('downloader:open', file.path));
                 const revealBtn = pillButton('Reveal');
-                revealBtn.addEventListener('click', () => ipcRenderer.invoke('downloader:reveal', file.path));
-                row.appendChild(openBtn);
+                revealBtn.addEventListener('click', () => act('downloader:reveal', file.path));
+                row.append(...playerButtons(file.path));
+                if (!isMediaFile(file.path)) row.appendChild(openBtn);
                 row.appendChild(revealBtn);
             } else {
                 row.appendChild(styled('div', { fontSize: '11px', color: '#ff9b9b' }, { innerText: 'Missing' }));
@@ -504,12 +541,12 @@ function initDownloaderUI() {
             renderFiles();
         } catch (error) {
             filesList.innerHTML = '';
-            filesList.appendChild(styled('div', { fontSize: '12px', color: '#ff9b9b' }, { innerText: error instanceof Error ? error.message : 'Could not scan the download folder.' }));
+            filesList.appendChild(styled('div', { fontSize: '12px', color: '#ff9b9b' }, { innerText: errorText(error, 'Could not scan the download folder.') }));
         }
     }
-    filesSearch.addEventListener('input', renderFiles);
+    filesSearch.addEventListener('input', debounce(renderFiles, 150));
     filesRefreshBtn.addEventListener('click', loadFiles);
-    filesOpenFolderBtn.addEventListener('click', () => ipcRenderer.invoke('downloader:open-download-folder'));
+    filesOpenFolderBtn.addEventListener('click', () => act('downloader:open-download-folder'));
 
     // ============================ Supported Sites tab ==========================
     const sitesPane = styled('div', { display: 'none' });
@@ -548,15 +585,73 @@ function initDownloaderUI() {
             renderSites();
         } catch (error) {
             sitesList.innerHTML = '';
-            sitesList.appendChild(styled('div', { fontSize: '12px', color: '#ff9b9b' }, { innerText: error instanceof Error ? error.message : 'Could not load the supported-sites directory.' }));
+            sitesList.appendChild(styled('div', { fontSize: '12px', color: '#ff9b9b' }, { innerText: errorText(error, 'Could not load the supported-sites directory.') }));
         }
     }
-    sitesSearch.addEventListener('input', renderSites);
+    sitesSearch.addEventListener('input', debounce(renderSites, 150));
+
+    // ============================= Settings tab =============================
+    const settingsPane = styled('div', { display: 'none' });
+    const settingsForm = styled('div', { display: 'grid', gridTemplateColumns: '1fr auto', gap: '10px 16px', alignItems: 'center', fontSize: '13px', marginBottom: '18px' });
+    const settingFields = [
+        { key: 'maxConcurrent', label: 'Downloads at the same time', min: 1, max: 4 },
+        { key: 'concurrentFragments', label: 'Connections per download', min: 1, max: 8 },
+        { key: 'retryLimit', label: 'Attempts before giving up', min: 1, max: 8 },
+        { key: 'connectionTimeout', label: 'Connection timeout (seconds)', min: 10, max: 120 },
+        { key: 'playlistPacing', label: 'Pause between requests (seconds)', min: 0, max: 5, step: 0.5 },
+        { key: 'keepPartialFiles', label: 'Keep partial files so downloads can resume' },
+        { key: 'completionNotifications', label: 'Notify when a download finishes' },
+        { key: 'completionSound', label: 'Play a sound when a download finishes' },
+    ].map((field) => {
+        const isNumber = field.min !== undefined;
+        const input = styled('input', isNumber ? {
+            width: '70px', padding: '6px 8px', borderRadius: '5px', fontSize: '13px', colorScheme: 'dark',
+            background: 'rgba(255, 255, 255, 0.05)', border: '1px solid rgba(255, 255, 255, 0.1)', color: 'var(--text-color, #e0e0e0)'
+        } : { justifySelf: 'end' }, isNumber ? { type: 'number', min: field.min, max: field.max, step: field.step || 1 } : { type: 'checkbox' });
+        input.id = `downloader-setting-${field.key}`;
+        input.addEventListener('change', () => saveSetting({ [field.key]: isNumber ? input.valueAsNumber : input.checked }));
+        settingsForm.append(styled('label', {}, { innerText: field.label, htmlFor: input.id }), input);
+        return { ...field, input, isNumber };
+    });
+    const filenameSelect = buildSelect([{ value: 'title-id', label: 'Title [id]' }, { value: 'title-only', label: 'Title' }]);
+    filenameSelect.id = 'downloader-setting-filenameStyle';
+    filenameSelect.addEventListener('change', () => saveSetting({ filenameStyle: filenameSelect.value }));
+    settingsForm.append(styled('label', {}, { innerText: 'File names', htmlFor: filenameSelect.id }), filenameSelect);
+
+    const logHeader = styled('div', { display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '13px', fontWeight: '600', marginBottom: '8px' }, { innerText: 'Log' });
+    const clearLogBtn = pillButton('Clear log');
+    clearLogBtn.addEventListener('click', () => act('downloader:clear-logs').then(loadLog));
+    logHeader.appendChild(clearLogBtn);
+    const logList = styled('pre', { margin: '0', maxHeight: '240px', overflowY: 'auto', fontSize: '11px', whiteSpace: 'pre-wrap', userSelect: 'text', color: 'rgba(255, 255, 255, 0.65)' });
+    settingsPane.append(settingsForm, logHeader, logList);
+
+    function showSettings() {
+        settingFields.forEach(({ key, input, isNumber }) => {
+            if (isNumber) input.value = settings[key];
+            else input.checked = settings[key];
+        });
+        filenameSelect.value = settings.filenameStyle;
+    }
+    async function saveSetting(patch) {
+        // The answer holds the values as they were accepted (numbers are kept within limits).
+        settings = (await act('downloader:update-settings', patch)) || settings;
+        showSettings();
+    }
+    async function loadLog() {
+        const entries = (await act('downloader:get-logs')) || [];
+        logList.innerText = entries.map((entry) => `${new Date(entry.createdAt).toLocaleString()}  ${entry.message}`).join('\n') || 'Nothing logged yet.';
+    }
+    async function loadSettings() {
+        settings = (await act('downloader:get-settings')) || settings;
+        if (settings) showSettings();
+        await loadLog();
+    }
 
     // ================================ Boot ====================================
     body.appendChild(downloadPane);
     body.appendChild(filesPane);
     body.appendChild(sitesPane);
+    body.appendChild(settingsPane);
     downloadPane.style.display = 'block';
     updateKindVisibility();
     (async () => {
@@ -568,7 +663,9 @@ function initDownloaderUI() {
             audioContainerSelect.value = settings.defaultAudioContainer;
         } catch { /* defaults stay blank until the user chooses a folder */ }
     })();
+
+    return { open: openModal };
 }
 
-module.exports = { initDownloaderUI };
+module.exports = { createDownloader };
 export {};

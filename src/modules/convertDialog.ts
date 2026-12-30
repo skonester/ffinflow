@@ -23,7 +23,7 @@ const AUDIO_FORMATS = [
     { value: 'm4a', label: 'M4A Audio', extension: 'm4a', description: 'AAC in an MP4 wrapper — what Apple devices use by default.' },
     { value: 'aac', label: 'AAC Audio', extension: 'aac', description: 'Better quality than MP3 at the same file size.' },
 ];
-const AUDIO_EXTENSIONS = new Set(['.mp3', '.wav', '.ogg', '.aac', '.m4a', '.flac', '.wma', '.opus']);
+const AUDIO_EXTENSIONS = new Set(require('../media/extensions').AUDIO_EXTENSIONS);
 const LOSSLESS_AUDIO_FORMATS = new Set(['wav', 'flac']);
 const OPUS_FORMATS = new Set(['mkv-av1']);
 // These always copy what they can, so the Fast copy checkbox doesn't apply to them.
@@ -32,7 +32,7 @@ const KEEP_CODEC_FORMATS = new Set(['mp4-copy', 'mkv-copy']);
 // Mirrors DEFAULT_CONVERT_OPTIONS in media/convert-plan.ts.
 const DEFAULT_SETTINGS = {
     resolution: 'original', quality: 'standard', speed: 'balanced', removeAudio: false,
-    audioBitrate: 'auto', channels: 'original', sampleRate: 'original', volumeDb: 0, streamCopy: true,
+    audioBitrate: 'auto', channels: 'original', sampleRate: 'original', volumeDb: 0, hardware: false, streamCopy: true,
 };
 
 const PRESETS = {
@@ -103,8 +103,12 @@ function fieldLabel(text) {
     return label;
 }
 
-/** @param getCurrentFile returns the path of the file now playing, or null. */
-function initConvertDialog(getCurrentFile) {
+/**
+ * Builds the dialog and returns the function that opens it.
+ * @param getCurrentFile returns the path of the file now playing, or null.
+ * @param playFile plays a finished file in ffinflow.
+ */
+function createConvertDialog(getCurrentFile, playFile) {
     const overlay = document.createElement('div');
     overlay.id = 'convert-dialog-overlay';
     Object.assign(overlay.style, {
@@ -227,12 +231,14 @@ function initConvertDialog(getCurrentFile) {
     const audioSection = grid(settingRow('audioBitrate', 'Audio bitrate'), settingRow('channels', 'Channels'), settingRow('sampleRate', 'Sample rate'), settingRow('volumeDb', 'Volume'));
     const streamCopyRow = checkboxRow('streamCopy', 'Fast copy when possible',
         'Tracks already in the target format are copied as-is: much faster, no quality loss. Skipped for tracks you resize, adjust or shrink.');
+    const hardwareRow = checkboxRow('hardware', 'Encode with the graphics card',
+        'Much faster for H.264 video, with slightly larger files. If your graphics card cannot do it, the processor is used instead.');
     const resetBtn = document.createElement('button');
     resetBtn.innerText = 'Reset to defaults';
     Object.assign(resetBtn.style, { background: 'none', border: 'none', padding: '0', cursor: 'pointer', color: MUTED, fontSize: '12px', textDecoration: 'underline' });
     resetBtn.addEventListener('click', () => { Object.assign(settings, DEFAULT_SETTINGS); syncSettingsUi(); });
 
-    settingsPanel.append(fieldLabel('Preset'), presetSelect, videoSection, removeAudioRow, audioSection, streamCopyRow, resetBtn);
+    settingsPanel.append(fieldLabel('Preset'), presetSelect, videoSection, removeAudioRow, audioSection, streamCopyRow, hardwareRow, resetBtn);
 
     let settingsOpen = false;
     function setSettingsOpen(open) {
@@ -268,7 +274,10 @@ function initConvertDialog(getCurrentFile) {
         padding: '8px 16px', border: '1px solid var(--primary-color, #ff6600)', borderRadius: '5px',
         background: 'var(--primary-color, #ff6600)', color: '#fff', cursor: 'pointer', fontSize: '13px',
     });
-    buttonRow.append(cancelBtn, convertBtn);
+    const playBtn = document.createElement('button');
+    playBtn.innerText = 'Play in ffinflow';
+    Object.assign(playBtn.style, SECONDARY_BUTTON_STYLE, { display: 'none' });
+    buttonRow.append(cancelBtn, playBtn, convertBtn);
 
     box.append(titleEl, messageEl, fieldLabel('Input File'), inputRow, fieldLabel('Output Format'), formatSelect,
         formatDescriptionEl, planEl, settingsToggle, settingsPanel, progressWrap, buttonRow);
@@ -276,6 +285,8 @@ function initConvertDialog(getCurrentFile) {
     document.body.appendChild(overlay);
 
     let inputPath = null;
+    let inputHasVideo = null; // Known once the file has been probed
+    let convertedPath = null;
     let converting = false;
     let stopping = false;
 
@@ -286,8 +297,11 @@ function initConvertDialog(getCurrentFile) {
     }
 
     function currentFormats() {
-        const ext = inputPath ? path.extname(inputPath).toLowerCase() : '';
-        return AUDIO_EXTENSIONS.has(ext) ? AUDIO_FORMATS : VIDEO_FORMATS;
+        // An .mp4 or .mkv can hold only audio, so the contents decide once they are known.
+        const audioOnly = inputHasVideo === null
+            ? AUDIO_EXTENSIONS.has(inputPath ? path.extname(inputPath).toLowerCase() : '')
+            : !inputHasVideo;
+        return audioOnly ? AUDIO_FORMATS : VIDEO_FORMATS;
     }
 
     function currentKind() {
@@ -300,6 +314,8 @@ function initConvertDialog(getCurrentFile) {
         for (const key of Object.keys(FIELD_CHOICES)) controls[key].value = String(settings[key]);
         controls.removeAudio.checked = settings.removeAudio;
         controls.streamCopy.checked = settings.streamCopy;
+        controls.hardware.checked = settings.hardware;
+        hardwareRow.style.display = kind === 'video' && format !== 'mkv-av1' ? 'flex' : 'none';
 
         videoSection.style.display = kind === 'video' ? 'grid' : 'none';
         removeAudioRow.style.display = kind === 'video' ? 'flex' : 'none';
@@ -333,6 +349,12 @@ function initConvertDialog(getCurrentFile) {
             result = { success: false, error: e instanceof Error ? e.message : String(e) };
         }
         if (request !== previewRequest) return;
+        if (result.success && inputHasVideo !== result.summary.hasVideo) {
+            const before = currentFormats();
+            inputHasVideo = result.summary.hasVideo;
+            // The list changes to the right kind, which asks for a new preview.
+            if (currentFormats() !== before) { populateFormats(); return; }
+        }
         planEl.style.display = 'block';
         planEl.innerHTML = '';
         const heading = document.createElement('div');
@@ -394,6 +416,10 @@ function initConvertDialog(getCurrentFile) {
 
     function setInputPath(newPath) {
         inputPath = newPath;
+        inputHasVideo = null;
+        convertedPath = null;
+        playBtn.style.display = 'none';
+        planEl.style.display = 'none';
         inputPathEl.innerText = newPath ? path.basename(newPath) : 'No file selected';
         inputPathEl.title = newPath || '';
         populateFormats();
@@ -447,13 +473,18 @@ function initConvertDialog(getCurrentFile) {
         if (!outputPath) return;
 
         showMessage('');
+        playBtn.style.display = 'none';
         setConverting(true);
         try {
             const result = await ipcRenderer.invoke('convert-media', inputPath, outputPath, format, { ...settings });
             if (result.success) {
-                const note = result.fellBack ? '\nFast copy was not possible for this file, so it was fully re-encoded.'
-                    : result.streamCopied ? '\nMatching tracks were copied without re-encoding.' : '';
-                showMessage(`Converted successfully to ${path.basename(outputPath)}${note}`);
+                const notes = [...(result.warnings || [])];
+                if (result.fellBack) notes.push('Fast copy was not possible for this file, so it was fully re-encoded.');
+                else if (result.streamCopied) notes.push('Matching tracks were copied without re-encoding.');
+                if (settings.hardware) notes.push(result.hardware ? 'Encoded with the graphics card.' : result.streamCopied && !result.fellBack ? '' : 'The graphics card was not used for this file.');
+                showMessage([`Converted successfully to ${path.basename(outputPath)}`, ...notes.filter(Boolean)].join('\n'));
+                convertedPath = outputPath;
+                playBtn.style.display = '';
                 shell.showItemInFolder(outputPath);
             } else if (result.cancelled) {
                 showMessage('Conversion stopped. Your file and settings are kept, so you can adjust them and convert again.', 'info');
@@ -467,6 +498,7 @@ function initConvertDialog(getCurrentFile) {
         }
     });
 
+    playBtn.addEventListener('click', () => { closeDialog(); playFile(convertedPath); });
     cancelBtn.addEventListener('click', () => (converting ? stopConversion() : closeDialog()));
     overlay.addEventListener('click', (e) => { if (e.target === overlay) closeDialog(); });
     document.addEventListener('keydown', (e) => {
@@ -488,17 +520,18 @@ function initConvertDialog(getCurrentFile) {
         progressStats.innerText = stats.join('  ·  ');
     });
 
-    ipcRenderer.on('menu-convert-file', () => {
+    function open() {
         if (!converting) {
             showMessage('');
             setInputPath(getCurrentFile());
         }
         overlay.style.display = 'flex';
-    });
+    }
 
     syncSettingsUi();
     updateButtons();
+    return { open };
 }
 
-module.exports = { initConvertDialog };
+module.exports = { createConvertDialog };
 export {};

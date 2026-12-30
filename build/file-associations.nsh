@@ -20,6 +20,10 @@
   !insertmacro ${ACTION} ".wmv" "Video"
   !insertmacro ${ACTION} ".ts" "Video"
   !insertmacro ${ACTION} ".m4v" "Video"
+  !insertmacro ${ACTION} ".mpg" "Video"
+  !insertmacro ${ACTION} ".mpeg" "Video"
+  !insertmacro ${ACTION} ".ogv" "Video"
+  !insertmacro ${ACTION} ".vob" "Video"
 !macroend
 
 !macro FFinflowAudioExtensions ACTION

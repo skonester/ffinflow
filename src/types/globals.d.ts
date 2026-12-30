@@ -11,16 +11,9 @@ declare global {
   var clickTimeout: any;
   var controlsTimeout: any;
   var isFullscreen: boolean;
-  var seekTargetTime: number | null;
-  var isSeekingSmooth: boolean;
-  var lastSeekUpdate: number;
   var isDragging: boolean;
   var animationFrame: any;
   var lastVolume: number;
-  var volumeChanged: boolean;
-  var mediaErrorDialogOpen: boolean;
-  var hardwareFallbackAttemptedPath: string | null;
-  var preparedFallbackAttemptedPath: string | null;
   
   // DOM Elements declared globally in renderer
   var mediaPlayer: HTMLVideoElement;
@@ -45,14 +38,12 @@ declare global {
   var ipcRenderer: any;
   var showControls: () => void;
   var supportedFormats: string[];
-  var addToPlaylist: (filePath: string) => Promise<any>;
+  var addToPlaylist: (filePath: string) => any;
   var MINIMUM_POSITION: number;
   var INACTIVITY_TIMEOUT: number;
   var MIN_WINDOW_WIDTH: number;
   
   // Shared helper classes & instances
-  var subtitlesManager: any;
-  var hardwareAcceleration: any;
 
   // Shared functions
   function playFile(filePath: string): Promise<void>;

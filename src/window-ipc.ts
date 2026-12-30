@@ -16,9 +16,14 @@ export function registerWindowIpc(ipcMain: IpcMain, getWindow: () => BrowserWind
     window.setAutoHideMenuBar(!show);
   });
 
+  ipcMain.on("window:toggle-fullscreen", event => {
+    const window = getLiveWindow(event);
+    window?.setFullScreen(!window.isFullScreen());
+  });
+
   ipcMain.on("enforce-min-size", (event, dimensions: { width: number; height: number }) => {
     const window = getLiveWindow(event);
-    if (!window) return;
+    if (!window || ![dimensions?.width, dimensions?.height].every(n => Number.isInteger(n) && n > 0)) return;
     window.setMinimumSize(dimensions.width, dimensions.height);
   });
 }

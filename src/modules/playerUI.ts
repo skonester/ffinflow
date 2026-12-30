@@ -1,14 +1,30 @@
+const { isModalOpen } = require("./utils");
 const controlsOverlay = document.getElementById("controls-overlay");
 
 function showControls() {
-  controlsOverlay.style.opacity = "1";
-  document.body.classList.remove("hide-cursor");
+  if (controlsOverlay.style.opacity !== "1") {
+    controlsOverlay.style.opacity = "1";
+    document.body.classList.remove("hide-cursor");
+  }
 
   clearTimeout(controlsTimeout);
   controlsTimeout = setTimeout(hideControls, INACTIVITY_TIMEOUT);
 }
 
+function controlsInUse() {
+  const subtitleMenu = document.querySelector(".subtitle-menu") as HTMLElement;
+  return mediaPlayer.paused || isDragging || controlsOverlay.matches(":hover") || isModalOpen() ||
+    subtitleMenu?.style.display === "block" ||
+    !!document.querySelector(".speed-options.open");
+}
+
 function hideControls() {
+  if (controlsInUse()) {
+    // Check again later instead of hiding something the user is working with.
+    clearTimeout(controlsTimeout);
+    controlsTimeout = setTimeout(hideControls, INACTIVITY_TIMEOUT);
+    return;
+  }
   controlsOverlay.style.opacity = "0";
   document.body.classList.add("hide-cursor");
 }

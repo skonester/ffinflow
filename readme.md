@@ -37,8 +37,9 @@ A desktop media player and downloader for **Windows and Linux**, built with Elec
 - Automatic media preparation: remux compatible streams, convert unsupported audio, or re-encode video when needed
 - Compatible video is kept without re-encoding wherever possible, and audio channel counts are preserved
 - Drag-and-drop playlist with shuffle, repeat, and reordering
-- External and embedded subtitle support
-- Media info overlay (codec, resolution, bitrate, audio/subtitle tracks)
+- External and embedded subtitles with adjustable delay, and switching between audio tracks
+- Seek-bar thumbnails, album art, and an **Up next** prompt for the following episode
+- Detailed media info overlay (press **I**): codec profiles, bit depth, color space, HDR, encoder and its settings, audio and subtitle tracks, chapters, and live playback statistics
 - 18 built-in visual themes, with **Tokyo Night** as the default
 - Remembers playback position, volume, and playlist between sessions
 - **Convert Media** for video and audio exports (H.264, AV1, MP3, FLAC and more), including **keep-original-codecs MP4/MKV** that change the container in seconds, presets and quality settings, and a preview of which tracks will be copied or re-encoded. See [Convert Media](#-convert-media)
@@ -80,17 +81,33 @@ The Flatpak package supports Wayland and X11 and has access to your home directo
 
 | Type | Extensions |
 | :--- | :--- |
-| Video | `.mp4` `.mkv` `.avi` `.webm` `.mov` `.flv` `.m4v` `.3gp` `.wmv` `.ts` |
+| Video | `.mp4` `.mkv` `.avi` `.webm` `.mov` `.flv` `.m4v` `.3gp` `.wmv` `.ts` `.mpg` `.mpeg` `.ogv` `.vob` |
 | Audio | `.mp3` `.wav` `.ogg` `.aac` `.m4a` `.flac` `.wma` `.opus` |
 | Subtitles | `.srt` `.vtt` `.ass` `.ssa` `.sub` |
 
-Playback depends on the file's container, codecs, and the system's decoding capabilities. The bundled FFmpeg engine prepares incompatible files before playback. For example, E-AC3 or DTS audio can be converted while compatible HEVC video is retained.
+MP4, MKV, MOV and WebM files play directly when their codecs are supported, without making a copy. Playback depends on the file's container, codecs, and the system's decoding capabilities. The bundled FFmpeg engine prepares incompatible files before playback. For example, E-AC3 or DTS audio can be converted while compatible HEVC video is retained.
 
-Prepared files are saved **beside the original** as `<name>_FIXED.mp4`. If that name is occupied, a number is added. The original file is preserved, and validated conversions are reused when reopening it. A small `.ffinflow.json` sidecar records the conversion. The source directory must be writable when preparation is needed.
+Prepared files are saved **beside the original** as `<name>_FIXED.mp4`. If that name is occupied, a number is added. The original file is preserved, and validated conversions are reused when reopening it. A small `.ffinflow.json` sidecar records the conversion. If the folder is read-only, the copy goes to ffinflow's own cache folder instead (up to 20 GB, oldest copies removed first).
 
 ### 🔄 Convert Media
 
 Open **File → Convert Media...** (Ctrl+Shift+V), pick a file and an output format, then press **Convert**. The file playing now is selected automatically.
+
+#### New in 1.6.0
+
+- **MKV and MOV play directly** when their codecs are supported (such as HEVC, AV1 or VP9 with AAC or Opus), so they start at once and no copy is made.
+- **Faster E-AC3, AC3 and DTS conversion**: the file is written once instead of twice, and sound from lossy tracks is stored as 16-bit FLAC. A 2 h 18 min film went from 3 min 19 s to 26 s on our test PC.
+- **Playback that recovers**: if preparing a file fails, ffinflow retries with safer settings, and re-encodes the video only as a last resort. Video your PC cannot decode (such as HEVC without hardware support) is converted automatically. Preparation can be cancelled, and stops when you switch files.
+- **Audio tracks**: choose between a file's audio tracks in the subtitle menu.
+- **Subtitles**: embedded tracks load when you pick one, so files open faster. ASS, SSA and text-based SUB files work, and changing the delay no longer drifts or loses cue positions.
+- **Seek-bar thumbnails, album art and Up next**: preview a position before you jump, see cover art for music, and continue with the next episode in the folder.
+- **Full Media Info overlay**: press **I** for codec profile and level, bit depth, color space, HDR details, encoder settings, every audio and subtitle track, clickable chapters, and whether the original or a converted copy is playing.
+- **Keyboard shortcuts act once**, and typing in a text field no longer controls playback.
+- **Graphics card encoding**: optional in Convert Media for H.264 (NVIDIA, Intel, AMD). A subtitle or audio track that cannot be copied no longer causes the whole video to be re-encoded.
+- **Faster downloads**: MP4 downloads keep the original quality without re-encoding. Pick **H.264 MP4** if you need it for older devices. Finished files can be played or added to the playlist, and there is a **Settings & Log** tab.
+- **Updates ask first**: nothing is downloaded before you agree.
+- **Set as Default Player** no longer alters protected Windows settings; you make the final choice in Windows Settings.
+- **Faster start and large folders**: the window appears sooner, and folders with hundreds of files open without a freeze.
 
 #### New in 1.5.8
 

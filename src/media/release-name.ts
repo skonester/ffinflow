@@ -1,9 +1,11 @@
-import { basename, extname } from "node:path";
+import { readdir } from "node:fs/promises";
+import { basename, dirname, extname, join } from "node:path";
 import { parse, type ParseResult } from "parsium-media";
+import { VIDEO_EXTENSIONS } from "./extensions";
 
 // Parsium is tuned for scene/torrent video names; music names like
 // "01 - Artist - Song.mp3" get misread as episodes, so audio keeps its raw name.
-const videoExtensions = new Set([".mp4", ".mkv", ".avi", ".webm", ".mov", ".flv", ".m4v", ".3gp", ".wmv", ".ts"]);
+const videoExtensions = new Set(VIDEO_EXTENSIONS);
 
 export interface ReleaseInfo {
   displayTitle: string;
@@ -77,4 +79,34 @@ export function isSameRelease(videoPath: string, subtitlePath: string): boolean 
   if (video.seasons?.length && subtitle.seasons?.length && !sameNumbers(video.seasons, subtitle.seasons)) return false;
   if (video.year && subtitle.year && video.year !== subtitle.year) return false;
   return true;
+}
+
+/** Picks the episode after this one: the next number in the season, else the first of the next season. */
+export function nextEpisode(videoPath: string, siblings: string[]): string | null {
+  const read = (file: string) => {
+    if (!videoExtensions.has(extname(file).toLowerCase())) return null;
+    try {
+      const { title, seasons = [], episodes = [] } = parse(basename(file));
+      const episode = episodes.at(-1);
+      return title && episode !== undefined ? { file, title: normalizeTitle(title), season: seasons[0] ?? 0, first: episodes[0]!, episode } : null;
+    } catch {
+      return null;
+    }
+  };
+  const current = read(videoPath);
+  if (!current) return null;
+  const others = siblings
+    // "Movie_FIXED.mp4" files are ffinflow's own prepared copies.
+    .filter(file => !/_FIXED(?: \(\d+\))?\.mp4$/i.test(file))
+    .map(read)
+    .filter(e => e !== null && e.title === current.title);
+  const next = others.find(e => e!.season === current.season && e!.first === current.episode + 1)
+    ?? others.find(e => e!.season === current.season + 1 && current.season > 0 && e!.first === 1);
+  return next?.file ?? null;
+}
+
+export async function findNextEpisode(videoPath: string): Promise<string | null> {
+  const directory = dirname(videoPath);
+  const next = nextEpisode(videoPath, await readdir(directory));
+  return next ? join(directory, next) : null;
 }

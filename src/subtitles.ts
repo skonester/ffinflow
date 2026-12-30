@@ -1,1243 +1,368 @@
+// Subtitles and audio tracks. Tracks are only listed when a file opens (from the shared
+// FFprobe result); a subtitle is read, extracted and converted when the user picks it.
 const { ipcRenderer } = require("electron");
 const fs = require("fs").promises;
-const srt2vtt = require("srt-to-vtt");
 const { createReadStream } = require("fs");
-const Store = require("electron-store");
-const os = require("os");
-const { promisify } = require("util");
-const writeFile = promisify(fs.writeFile);
-const mkdir = promisify(fs.mkdir);
-
-const { app } = require("@electron/remote");
-const ffmpeg = require("fluent-ffmpeg");
 const path = require("path");
-const { pathToFileURL } = require("url");
+const store = require("./modules/store");
+const { escapeHtml } = require("./modules/utils");
 const { isSameRelease } = require("./media/release-name");
+const { SUBTITLE_EXTENSIONS } = require("./media/extensions");
+const { normalizeVtt, shiftVtt } = require("./media/vtt");
 
-let ffmpegBinary: string;
-let ffprobeBinary: string;
+const LANGUAGE_NAMES: Record<string, string> = {
+  eng: "English",
+  en: "English",
+  spa: "Spanish",
+  es: "Spanish",
+  fre: "French",
+  fr: "French",
+  ger: "German",
+  de: "German",
+  ita: "Italian",
+  it: "Italian",
+  jpn: "Japanese",
+  ja: "Japanese",
+  kor: "Korean",
+  ko: "Korean",
+  chi: "Chinese",
+  zh: "Chinese",
+  rus: "Russian",
+  ru: "Russian",
+  por: "Portuguese",
+  pt: "Portuguese",
+  ara: "Arabic",
+  ar: "Arabic",
+  hin: "Hindi",
+  hi: "Hindi",
+  ben: "Bengali",
+  bn: "Bengali",
+  vie: "Vietnamese",
+  vi: "Vietnamese",
+  tha: "Thai",
+  th: "Thai",
+  nld: "Dutch",
+  nl: "Dutch",
+  pol: "Polish",
+  pl: "Polish",
+  tur: "Turkish",
+  tr: "Turkish",
+  ukr: "Ukrainian",
+  uk: "Ukrainian",
+  swe: "Swedish",
+  sv: "Swedish",
+  dan: "Danish",
+  da: "Danish",
+  fin: "Finnish",
+  fi: "Finnish",
+  nor: "Norwegian",
+  no: "Norwegian",
+  heb: "Hebrew",
+  he: "Hebrew",
+  iw: "Hebrew",
+  hun: "Hungarian",
+  hu: "Hungarian",
+  ces: "Czech",
+  cs: "Czech",
+  ell: "Greek",
+  el: "Greek",
+  ron: "Romanian",
+  rum: "Romanian",
+  ro: "Romanian",
+  ind: "Indonesian",
+  id: "Indonesian",
+  may: "Malay",
+  ms: "Malay",
+  cat: "Catalan",
+  ca: "Catalan",
+  bul: "Bulgarian",
+  bg: "Bulgarian",
+  hrv: "Croatian",
+  hr: "Croatian",
+  srp: "Serbian",
+  sr: "Serbian",
+  slk: "Slovak",
+  sk: "Slovak",
+  slv: "Slovenian",
+  sl: "Slovenian",
+};
 
-function initializeFfmpeg() {
-  try {
-    if (!app.isPackaged) {
-      // Development mode
-      ffmpegBinary = require("ffmpeg-static");
-      ffprobeBinary = require("ffprobe-static").path;
-    } else {
-      // Production mode
-      const ffmpegBinaryDir = path.join(
-        process.resourcesPath,
-        "ffmpeg-binaries",
-      );
-      const isWin = process.platform === "win32";
-      const ffmpegExt = isWin ? ".exe" : "";
-      const ffprobeExt = isWin ? ".exe" : "";
+// Pictures of text: there is nothing to convert, so an HTML video cannot show them.
+const IMAGE_SUBTITLES = new Set(["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"]);
 
-      ffmpegBinary = path.join(ffmpegBinaryDir, `ffmpeg${ffmpegExt}`);
-      ffprobeBinary = path.join(ffmpegBinaryDir, `ffprobe${ffprobeExt}`);
-    }
-
-    // Set FFmpeg paths
-    ffmpeg.setFfmpegPath(ffmpegBinary);
-    ffmpeg.setFfprobePath(ffprobeBinary);
-
-    // Verify the paths exist
-    const fs = require("fs");
-    if (!fs.existsSync(ffmpegBinary)) {
-      throw new Error(`FFmpeg binary not found at: ${ffmpegBinary}`);
-    }
-    if (!fs.existsSync(ffprobeBinary)) {
-      throw new Error(`FFprobe binary not found at: ${ffprobeBinary}`);
-    }
-
-    return true;
-  } catch (error) {
-    console.error("FFmpeg initialization error:", error);
-    return false;
-  }
+interface SubtitleEntry {
+  /** File path, or "embedded:<stream index>". */
+  key: string;
+  label: string;
+  language: string;
+  filePath?: string;
+  streamIndex?: number;
+  unsupported?: boolean;
+  /** Original WebVTT text without any delay. Every delay is computed from this. */
+  vtt?: string;
 }
 
 class SubtitlesManager {
-  debug: boolean;
-  store: any;
-  subtitleDelay: number;
-  lastSubtitleDelay: number;
   mediaPlayer: HTMLVideoElement;
-  currentSubtitles: any[];
-  embeddedSubtitles: any[];
-  activeTrack: TextTrack | null;
-  subtitleCache: Map<string, string>;
-  tempDir: string;
-  ffmpegAvailable: boolean;
+  entries: SubtitleEntry[] = [];
+  active: SubtitleEntry | null = null;
+  loadingKey: string | null = null;
+  message = "";
+  trackElement: HTMLTrackElement | null = null;
+  audioStreams: any[] = [];
+  subtitleDelay = 0;
   autoLoadEnabled: boolean;
-  defaultLanguage: string;
-  subtitleHistory: any;
-  lastSelectedLanguage: string | null;
-  globalSubtitleEnabled: boolean;
-  extractedEmbeddedSubtitles: Map<string, string>;
-  embeddedSubtitleHistory: any;
-  extractedSubtitlesCache: any;
-  lastSuccessfulSubtitle: string | null;
-  lastSuccessfulLanguage: string | null;
-  supportedFormats: string[];
-  languageCodes: Record<string, string>;
-  lastUsedLanguage: string | null;
-  currentVideoPath: string;
+  subtitleHistory: Record<string, string>;
+  embeddedSubtitleHistory: Record<string, { streamIndex: number; language: string }>;
+  currentVideoPath = "";
+  /** Change with every file and every selection, so late results are recognized and dropped. */
+  videoRequest = 0;
+  request = 0;
 
   constructor(mediaPlayer) {
-    this.debug = true; // Set to true to enable detailed logging
-
-    this.store = new Store();
-
-    // Initialize subtitle delay with stored value
-    this.subtitleDelay = this.store.get("subtitleDelay", 0);
-    this.lastSubtitleDelay = this.store.get("lastSubtitleDelay", 0);
-
-    // Rest of the constructor remains the same as in previous implementation
     this.mediaPlayer = mediaPlayer;
-    this.currentSubtitles = [];
-    this.embeddedSubtitles = [];
-    this.activeTrack = null;
-    this.subtitleCache = new Map();
-    this.tempDir = path.join(os.tmpdir(), "video-player-subtitles");
-
-    this.ffmpegAvailable = initializeFfmpeg();
-
-    if (!this.ffmpegAvailable) {
-      console.error(
-        "FFmpeg initialization failed. Embedded subtitles will not be available.",
-      );
-    }
-
-    this.store = new Store();
     this.autoLoadEnabled = store.get("autoLoadSubtitles", true);
-    this.defaultLanguage = store.get("defaultSubtitleLanguage", "eng");
     this.subtitleHistory = store.get("subtitleHistory", {});
-    this.lastSelectedLanguage = store.get("lastSelectedLanguage", null);
-    this.globalSubtitleEnabled = this.store.get("globalSubtitleEnabled", false);
+    this.embeddedSubtitleHistory = store.get("embeddedSubtitleHistory", {});
 
-    this.extractedEmbeddedSubtitles = new Map(); // Store extracted subtitle paths
-    this.embeddedSubtitleHistory = this.store.get(
-      "embeddedSubtitleHistory",
-      {},
-    );
-    this.extractedSubtitlesCache = store.get("extractedSubtitlesCache", {});
+    const style = document.createElement("style");
+    style.textContent = "::cue { white-space: pre-line; }";
+    document.head.appendChild(style);
 
-    this.initializeEmbeddedSubtitles();
-    this.initializeTempDirectory();
-
-    // Add these properties to track the last successful subtitle settings
-    this.lastSuccessfulSubtitle = this.store.get(
-      "lastSuccessfulSubtitle",
-      null,
-    );
-    this.lastSuccessfulLanguage = this.store.get(
-      "lastSuccessfulLanguage",
-      null,
-    );
-
-    // Bind the new save state method
-    this.saveSubtitleState = this.saveSubtitleState.bind(this);
-
-    // Add event listener for when the window closes
-    window.addEventListener("beforeunload", () => {
-      this.saveSubtitleState();
-      store.set(
-        "extractedSubtitlesCache",
-        Object.fromEntries(this.extractedEmbeddedSubtitles),
-      );
-      this.cleanupTempFiles();
-      this.store.set("embeddedSubtitleHistory", this.embeddedSubtitleHistory);
-    });
-
-    this.supportedFormats = [
-      ".srt",
-      ".vtt",
-      ".ass",
-      ".ssa",
-      ".sub",
-      ".ttml",
-      ".dfxp",
-    ];
-
-    // Expanded language codes
-    this.languageCodes = {
-      eng: "English",
-      en: "English",
-      spa: "Spanish",
-      es: "Spanish",
-      fre: "French",
-      fr: "French",
-      ger: "German",
-      de: "German",
-      ita: "Italian",
-      it: "Italian",
-      jpn: "Japanese",
-      ja: "Japanese",
-      kor: "Korean",
-      ko: "Korean",
-      chi: "Chinese",
-      zh: "Chinese",
-      rus: "Russian",
-      ru: "Russian",
-      por: "Portuguese",
-      pt: "Portuguese",
-      ara: "Arabic",
-      ar: "Arabic",
-      hin: "Hindi",
-      hi: "Hindi",
-      ben: "Bengali",
-      bn: "Bengali",
-      vie: "Vietnamese",
-      vi: "Vietnamese",
-      tha: "Thai",
-      th: "Thai",
-      nld: "Dutch",
-      nl: "Dutch",
-      pol: "Polish",
-      pl: "Polish",
-      tur: "Turkish",
-      tr: "Turkish",
-      ukr: "Ukrainian",
-      uk: "Ukrainian",
-      swe: "Swedish",
-      sv: "Swedish",
-      dan: "Danish",
-      da: "Danish",
-      fin: "Finnish",
-      fi: "Finnish",
-      nor: "Norwegian",
-      no: "Norwegian",
-      heb: "Hebrew",
-      he: "Hebrew",
-      iw: "Hebrew",
-      hun: "Hungarian",
-      hu: "Hungarian",
-      ces: "Czech",
-      cs: "Czech",
-      ell: "Greek",
-      el: "Greek",
-      ron: "Romanian",
-      rum: "Romanian",
-      ro: "Romanian",
-      ind: "Indonesian",
-      id: "Indonesian",
-      may: "Malay",
-      ms: "Malay",
-      cat: "Catalan",
-      ca: "Catalan",
-      bul: "Bulgarian",
-      bg: "Bulgarian",
-      hrv: "Croatian",
-      hr: "Croatian",
-      srp: "Serbian",
-      sr: "Serbian",
-      slk: "Slovak",
-      sk: "Slovak",
-      slv: "Slovenian",
-      sl: "Slovenian",
-    };
-
-    // Initialize subtitle menu after DOM is fully loaded
-    if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", () =>
-        this.initializeSubtitleMenu(),
-      );
-    } else {
-      this.initializeSubtitleMenu();
-    }
-
-    this.mediaPlayer.addEventListener("loadstart", () => {
-      this.clearSubtitles();
-    });
-
-    // Add listener for when tracks are added
-    this.mediaPlayer.textTracks.addEventListener("addtrack", () => {
-      this.disableAllTextTracks();
-    });
-
-    // Force cleanup when video loads
-    this.mediaPlayer.addEventListener("loadeddata", () => {
-      this.disableAllTextTracks();
-    });
-
-    this.updateSubtitleStyle();
+    this.initializeSubtitleMenu();
+    (this.mediaPlayer as any).audioTracks?.addEventListener("addtrack", () => this.updateSubtitleMenu());
+    (this.mediaPlayer as any).audioTracks?.addEventListener("removetrack", () => this.updateSubtitleMenu());
   }
 
-  log(...args) {
-    if (this.debug) {
-      console.log("[SubtitlesManager]", ...args);
-    }
-  }
-
-  setSubtitleDelay(delayInSeconds) {
-    // Store the delay value
-    this.subtitleDelay = delayInSeconds;
-    this.store.set("subtitleDelay", delayInSeconds);
-    this.store.set("lastSubtitleDelay", delayInSeconds);
-
-    this.log(`Setting subtitle delay to ${delayInSeconds.toFixed(1)}s`);
-
-    // Apply the delay to the current subtitle track if one is active
-    if (this.activeTrack) {
-      this.applySubtitleDelay();
-    }
-
-    // Update the UI to show the current delay
-    this.updateDelayDisplay();
-  }
-
-  applySubtitleDelay() {
-    if (!this.activeTrack) {
-      this.log("No active subtitle track to apply delay to");
-      return;
-    }
-
-    this.log(
-      `Applying ${this.subtitleDelay.toFixed(1)}s delay to subtitle track`,
-    );
-
-    // Get all track elements
-    const tracks = Array.from(this.mediaPlayer.getElementsByTagName("track"));
-
-    // For each track, we need to create a modified version with the delay applied
-    tracks.forEach((track) => {
-      // Only process if it's the active track
-      if (track.track === this.activeTrack) {
-        const originalPath = track.dataset.originalPath;
-        const isEmbedded = track.dataset.isEmbedded === "true";
-
-        this.log(`Processing track: ${track.label}`);
-
-        // Cache key for the delayed version
-        const cacheKey = `${originalPath}_delay_${this.subtitleDelay}`;
-
-        // If it's not in the cache or the delay has changed, process it
-        if (!this.subtitleCache.has(cacheKey)) {
-          this.log(`Generating delayed subtitle for ${cacheKey}`);
-
-          // Get the original VTT content
-          const originalVttSrc = track.src;
-
-          // Fetch the content and apply the delay
-          fetch(originalVttSrc)
-            .then((response) => {
-              if (!response.ok) {
-                throw new Error(
-                  `Failed to fetch subtitle content: ${response.status}`,
-                );
-              }
-              return response.text();
-            })
-            .then((vttContent) => {
-              // Apply the delay to the VTT content
-              this.log("Applying delay to VTT content");
-              const delayedVtt = this.applyDelayToVtt(
-                vttContent,
-                this.subtitleDelay,
-              );
-
-              // Create a new blob and URL
-              const blob = new Blob([delayedVtt], { type: "text/vtt" });
-              const url = URL.createObjectURL(blob);
-
-              // Cache the delayed version
-              this.subtitleCache.set(cacheKey, url);
-
-              // Update the track source
-              track.src = url;
-
-              // Make sure it's showing if it was the active track
-              this.log("Setting track mode to showing");
-              track.track.mode = "showing";
-              this.activeTrack = track.track;
-            })
-            .catch((err) => {
-              console.error("Error applying subtitle delay:", err);
-            });
-        } else {
-          this.log(`Using cached delayed subtitle for ${cacheKey}`);
-          // Use cached delayed version
-          track.src = this.subtitleCache.get(cacheKey);
-          track.track.mode = "showing";
-          this.activeTrack = track.track;
-        }
-      }
-    });
-  }
-
-  applyDelayToVtt(vttContent, delayInSeconds) {
-    // Parse the VTT content and apply the delay to each cue
-    const lines = vttContent.split("\n");
-    const output = [];
-
-    // VTT file always starts with "WEBVTT"
-    let inCue = false;
-    let isHeader = true;
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-
-      // Always include the WEBVTT header unchanged
-      if (isHeader) {
-        output.push(line);
-        if (line === "WEBVTT" || line.startsWith("WEBVTT ")) {
-          isHeader = false;
-        }
-        continue;
-      }
-
-      // Look for timestamp lines
-      if (line.includes("-->")) {
-        inCue = true;
-        const timestamps = line.split("-->");
-        if (timestamps.length === 2) {
-          const startTime = this.adjustTimestamp(
-            timestamps[0].trim(),
-            delayInSeconds,
-          );
-          const endTime = this.adjustTimestamp(
-            timestamps[1].trim(),
-            delayInSeconds,
-          );
-          output.push(`${startTime} --> ${endTime}`);
-        } else {
-          // If the line is malformed, just include it unchanged
-          output.push(line);
-        }
-      } else {
-        // Non-timestamp lines are included unchanged
-        output.push(line);
-      }
-
-      // Empty line means end of a cue
-      if (inCue && line === "") {
-        inCue = false;
-      }
-    }
-
-    return output.join("\n");
-  }
-
-  async initializeEmbeddedSubtitles() {
-    // Create temp directory if it doesn't exist
-    await this.initializeTempDirectory();
-
-    // Clear any existing extracted subtitles
-    await this.cleanupTempFiles();
-  }
-
-  adjustTimestamp(timestamp, delayInSeconds) {
-    // Parse the timestamp (format: HH:MM:SS.mmm)
-    const parts = timestamp.split(":");
-    if (parts.length !== 3) return timestamp;
-
-    const hours = parseInt(parts[0]);
-    const minutes = parseInt(parts[1]);
-    const secondsAndMs = parts[2].split(".");
-    const seconds = parseInt(secondsAndMs[0]);
-    const ms = parseInt(secondsAndMs[1] || "0");
-
-    // Convert to total milliseconds
-    let totalMs = (hours * 3600 + minutes * 60 + seconds) * 1000 + ms;
-
-    // Apply delay (convert delay from seconds to milliseconds)
-    totalMs += delayInSeconds * 1000;
-    if (totalMs < 0) totalMs = 0; // Don't allow negative times
-
-    // Convert back to timestamp format
-    const newHours = Math.floor(totalMs / 3600000);
-    totalMs %= 3600000;
-    const newMinutes = Math.floor(totalMs / 60000);
-    totalMs %= 60000;
-    const newSeconds = Math.floor(totalMs / 1000);
-    const newMs = totalMs % 1000;
-
-    return `${newHours.toString().padStart(2, "0")}:${newMinutes.toString().padStart(2, "0")}:${newSeconds.toString().padStart(2, "0")}.${newMs.toString().padStart(3, "0")}`;
-  }
-
-  updateDelayDisplay() {
-    const delayDisplay = document.getElementById("subtitle-delay-display");
-    if (delayDisplay) {
-      // Format the delay: for example "+1.5s" or "-0.5s"
-      const formattedDelay =
-        this.subtitleDelay > 0
-          ? `+${this.subtitleDelay.toFixed(1)}s`
-          : `${this.subtitleDelay.toFixed(1)}s`;
-
-      this.log(`Updating delay display to: ${formattedDelay}`);
-      delayDisplay.textContent = formattedDelay;
-
-      // Highlight if there's a non-zero delay
-      delayDisplay.classList.toggle("active", this.subtitleDelay !== 0);
-    } else {
-      this.log("Delay display element not found");
-    }
-  }
-
-  adjustSubtitleDelay(amount) {
-    // Adjust the delay by the given amount (positive or negative)
-    const newDelay = parseFloat((this.subtitleDelay + amount).toFixed(1));
-    this.log(`Adjusting subtitle delay by ${amount}s to ${newDelay}s`);
-    this.setSubtitleDelay(newDelay);
-  }
-
-  toggleDebugOverlay() {
-    let overlay = document.getElementById("subtitle-debug-overlay");
-
-    if (overlay) {
-      overlay.remove();
-      return;
-    }
-
-    overlay = document.createElement("div");
-    overlay.id = "subtitle-debug-overlay";
-    overlay.style.position = "absolute";
-    overlay.style.top = "10px";
-    overlay.style.left = "10px";
-    overlay.style.background = "rgba(0,0,0,0.7)";
-    overlay.style.color = "white";
-    overlay.style.padding = "10px";
-    overlay.style.borderRadius = "5px";
-    overlay.style.zIndex = "9999";
-    overlay.style.fontSize = "12px";
-    overlay.style.fontFamily = "monospace";
-
-    const updateDebugInfo = () => {
-      if (!document.getElementById("subtitle-debug-overlay")) return;
-
-      const trackElements = Array.from(
-        this.mediaPlayer.getElementsByTagName("track"),
-      );
-      const activeTrack = trackElements.find(
-        (track) => track.track === this.activeTrack,
-      );
-
-      overlay.innerHTML = `
-        <div>Subtitle Debug:</div>
-        <div>Current Delay: ${this.subtitleDelay.toFixed(1)}s</div>
-        <div>Tracks Count: ${trackElements.length}</div>
-        <div>Active Track: ${activeTrack ? "Yes" : "No"}</div>
-        ${activeTrack ? `<div>Track Path: ${activeTrack.dataset.originalPath.substring(0, 30)}...</div>` : ""}
-        ${activeTrack ? `<div>Track Src: ${activeTrack.src.substring(0, 30)}...</div>` : ""}
-        <div>Cache Entries: ${this.subtitleCache.size}</div>
-      `;
-
-      requestAnimationFrame(updateDebugInfo);
-    };
-
-    document.body.appendChild(overlay);
-    updateDebugInfo();
-  }
-
-  resetSubtitleDelay() {
-    this.log("Completely resetting subtitle delay system");
-
-    // Clear the delay values
-    this.subtitleDelay = 0;
-    this.store.set("subtitleDelay", 0);
-    this.store.set("lastSubtitleDelay", 0);
-
-    // Update the display
-    this.updateDelayDisplay();
-
-    // This is key: We need to actually reset the subtitles by reloading the active track
-    if (this.activeTrack) {
-      const trackElements = Array.from(
-        this.mediaPlayer.getElementsByTagName("track"),
-      );
-      const activeTrack = trackElements.find(
-        (track) => track.track === this.activeTrack,
-      );
-
-      if (activeTrack) {
-        const originalPath = activeTrack.dataset.originalPath;
-        const isEmbedded = activeTrack.dataset.isEmbedded === "true";
-        const streamIndex = activeTrack.dataset.streamIndex;
-
-        // Temporarily store active track info
-        const trackInfo = {
-          path: originalPath,
-          isEmbedded: isEmbedded,
-          streamIndex: streamIndex ? parseInt(streamIndex) : undefined,
-        };
-
-        // Disable current track
-        this.disableAllTextTracks();
-        this.activeTrack = null;
-
-        // Remove the track element
-        activeTrack.remove();
-
-        // Remove from cache
-        if (this.subtitleCache.has(originalPath)) {
-          const oldUrl = this.subtitleCache.get(originalPath);
-          if (oldUrl.startsWith("blob:")) {
-            URL.revokeObjectURL(oldUrl);
-          }
-          this.subtitleCache.delete(originalPath);
-        }
-
-        // Also clear any delayed versions
-        for (const [key, url] of [...this.subtitleCache.entries()]) {
-          if (key.startsWith(`${originalPath}_delay_`)) {
-            if (url.startsWith("blob:")) {
-              URL.revokeObjectURL(url);
-            }
-            this.subtitleCache.delete(key);
-          }
-        }
-
-        // Re-add the track with no delay
-        setTimeout(async () => {
-          try {
-            if (trackInfo.isEmbedded && trackInfo.streamIndex !== undefined) {
-              // Handle embedded subtitle
-              const embedInfo = this.embeddedSubtitles.find(
-                (s) => s.index === trackInfo.streamIndex,
-              );
-              if (embedInfo) {
-                await this.addSubtitleTrack(trackInfo.path, true, embedInfo);
-              }
-            } else {
-              // Handle external subtitle
-              await this.addSubtitleTrack(trackInfo.path, false);
-            }
-
-            // Re-activate the subtitle
-            await this.setActiveSubtitle(trackInfo.path);
-
-            this.log("Successfully reset and reloaded subtitle");
-          } catch (err) {
-            console.error("Error reloading subtitle after reset:", err);
-          }
-        }, 100);
-      }
-    }
-  }
-
-  async detectEmbeddedSubtitles(videoPath: string): Promise<any[]> {
-    if (!this.ffmpegAvailable) {
-      return [];
-    }
-
-    if (!videoPath) {
-      return [];
-    }
-
-    return new Promise((resolve, reject) => {
-      ffmpeg.ffprobe(videoPath, (err, metadata) => {
-        if (err) {
-          resolve([]);
-          return;
-        }
-
-        if (!metadata || !metadata.streams) {
-          resolve([]);
-          return;
-        }
-
-        const subtitleStreams = metadata.streams.filter(
-          (stream) => stream.codec_type === "subtitle",
-        );
-
-        const subtitleInfo = subtitleStreams.map((stream) => ({
-          index: stream.index,
-          language: stream.tags?.language || "und",
-          title: stream.tags?.title || `Stream ${stream.index}`,
-          codec: stream.codec_name,
-        }));
-
-        resolve(subtitleInfo);
-      });
-    });
-  }
-
-  saveSubtitleState() {
-    // Save current subtitle state
-    this.store.set("globalSubtitleEnabled", !!this.activeTrack);
-    this.store.set("subtitleDelay", this.subtitleDelay);
-
-    if (this.lastSuccessfulSubtitle) {
-      this.store.set("lastSuccessfulSubtitle", this.lastSuccessfulSubtitle);
-    } else {
-      this.store.delete("lastSuccessfulSubtitle");
-    }
-    if (this.lastSuccessfulLanguage) {
-      this.store.set("lastSuccessfulLanguage", this.lastSuccessfulLanguage);
-    } else {
-      this.store.delete("lastSuccessfulLanguage");
-    }
-
-    this.store.set("subtitleHistory", this.subtitleHistory);
-    if (this.lastUsedLanguage) {
-      this.store.set("lastUsedLanguage", this.lastUsedLanguage);
-    } else {
-      this.store.delete("lastUsedLanguage");
-    }
-  }
-
-  initializeSubtitleMenu() {
-    // First remove any existing menu to prevent duplicates
-    const existingMenu = document.querySelector(".subtitle-menu");
-    if (existingMenu) {
-      existingMenu.remove();
-    }
-
-    // Create and append the subtitle menu to the controls overlay
-    const controlsOverlay = document.getElementById("controls-overlay");
-    if (!controlsOverlay) {
-      return;
-    }
-
-    const advancedOptions = controlsOverlay.querySelector(".advanced-options");
-    if (!advancedOptions) {
-      return;
-    }
-
-    // Create subtitle button
-    const subtitleButton = document.createElement("button");
-    subtitleButton.className = "control-button";
-    subtitleButton.id = "subtitles-button";
-    subtitleButton.title = "Subtitles";
-    subtitleButton.innerHTML = `
-      <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M3 7c0-1.1.9-2 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>
-        <path d="M7 12h3"/>
-        <path d="M14 12h3"/>
-        <path d="M7 16h10"/>
-      </svg>
-    `;
-
-    // Create subtitle menu
-    const subtitleMenu = document.createElement("div");
-    subtitleMenu.className = "subtitle-menu";
-    subtitleMenu.style.position = "absolute";
-    subtitleMenu.style.display = "none";
-    subtitleMenu.innerHTML = `
-      <div class="subtitle-options">
-        <div class="subtitle-track-list"></div>
-
-        <div class="subtitle-delay-controls">
-          <div class="subtitle-delay-header">
-            <span>Subtitle Delay: </span>
-            <span id="subtitle-delay-display">${this.subtitleDelay.toFixed(1)}s</span>
-          </div>
-          <div class="subtitle-delay-buttons">
-            <button id="subtitle-delay-decrease">-0.1s</button>
-            <button id="subtitle-delay-reset">Reset</button>
-            <button id="subtitle-delay-increase">+0.1s</button>
-          </div>
-          <div class="subtitle-delay-buttons secondary">
-            <button id="subtitle-delay-decrease-large">-1.0s</button>
-            <button id="subtitle-delay-increase-large">+1.0s</button>
-          </div>
-
-        <div class="subtitle-controls">
-          <button id="load-subtitle">Load Subtitle File</button>
-          <label>
-            <input type="checkbox" id="auto-load-subtitles" ${this.autoLoadEnabled ? "checked" : ""}>
-            Auto-load subtitles
-          </label>
-      </div>
-    `;
-
-    // Insert elements
-    advancedOptions.insertBefore(subtitleButton, advancedOptions.firstChild);
-    controlsOverlay.appendChild(subtitleMenu);
-
-    // Event listeners
-    subtitleButton.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const isVisible = subtitleMenu.style.display === "block";
-      subtitleMenu.style.display = isVisible ? "none" : "block";
-      subtitleButton.classList.toggle("active", !isVisible);
-    });
-
-    document
-      .getElementById("auto-load-subtitles")
-      ?.addEventListener("change", (e) => {
-        this.autoLoadEnabled = (e.target as HTMLInputElement).checked;
-        store.set("autoLoadSubtitles", this.autoLoadEnabled);
-      });
-
-    document.getElementById("load-subtitle")?.addEventListener("click", () => {
-      this.loadSubtitleFile();
-    });
-
-    // Add event listeners for delay controls
-    document
-      .getElementById("subtitle-delay-decrease")
-      ?.addEventListener("click", () => {
-        this.log("Decrease button clicked");
-        this.adjustSubtitleDelay(-0.1);
-      });
-
-    document
-      .getElementById("subtitle-delay-increase")
-      ?.addEventListener("click", () => {
-        this.log("Increase button clicked");
-        this.adjustSubtitleDelay(0.1);
-      });
-
-    document
-      .getElementById("subtitle-delay-decrease-large")
-      ?.addEventListener("click", () => {
-        this.log("Large decrease button clicked");
-        this.adjustSubtitleDelay(-1.0);
-      });
-
-    document
-      .getElementById("subtitle-delay-increase-large")
-      ?.addEventListener("click", () => {
-        this.log("Large increase button clicked");
-        this.adjustSubtitleDelay(1.0);
-      });
-
-    document
-      .getElementById("subtitle-delay-reset")
-      ?.addEventListener("click", (e) => {
-        e.stopPropagation(); // Prevent event bubbling
-        this.log("Reset button clicked");
-        this.resetSubtitleDelay();
-      });
-
-    // Update the delay display with current value
-    this.updateDelayDisplay();
-
-    // Close menu when clicking outside
-    document.addEventListener("click", (e) => {
-      if (!subtitleMenu.contains(e.target as Node) && e.target !== subtitleButton) {
-        subtitleMenu.style.display = "none";
-        subtitleButton.classList.remove("active");
-      }
-    });
-
-    // Prevent menu close when clicking inside
-    subtitleMenu.addEventListener("click", (e) => {
-      e.stopPropagation();
-    });
-
+  // --- Listing ---
+
+  clearSubtitles() {
+    this.videoRequest++;
+    this.request++;
+    this.removeTrack();
+    this.entries = [];
+    this.active = null;
+    this.audioStreams = [];
+    this.loadingKey = null;
+    this.message = "";
+    this.currentVideoPath = "";
     this.updateSubtitleMenu();
   }
 
-  async initializeTempDirectory() {
+  /** @param videoPath the original file, never a prepared copy (copies have no subtitles). */
+  async detectSubtitles(videoPath) {
+    this.clearSubtitles();
+    if (!videoPath) return;
+    this.currentVideoPath = videoPath;
+    this.subtitleDelay = 0;
+    this.updateDelayDisplay();
+    const request = this.videoRequest;
+
+    const [info, external] = await Promise.all([
+      ipcRenderer.invoke("probe-media-info", videoPath).catch(() => null),
+      this.findExternalSubtitles(videoPath),
+    ]);
+    if (request !== this.videoRequest) return;
+
+    this.audioStreams = info?.audio ?? [];
+    const embedded = (info?.subtitles ?? []).map((stream, index) => this.embeddedEntry(stream, index));
+    // A file loaded by hand while the probe ran is already listed.
+    const listed = new Set(this.entries.map((entry) => entry.key));
+    this.entries = [...embedded, ...external.map((file) => this.externalEntry(file)).filter((entry) => !listed.has(entry.key)), ...this.entries];
+    this.updateSubtitleMenu();
+
+    if (!this.autoLoadEnabled || this.active || this.loadingKey) return;
+    const remembered = this.embeddedSubtitleHistory[videoPath];
+    const key = remembered ? `embedded:${remembered.streamIndex}` : this.subtitleHistory[videoPath];
+    if (key && this.entries.some((entry) => entry.key === key && !entry.unsupported)) await this.setActiveSubtitle(key);
+  }
+
+  async findExternalSubtitles(videoPath): Promise<string[]> {
+    const directory = path.dirname(videoPath);
+    const stem = path.parse(videoPath).name.toLowerCase();
     try {
-      await mkdir(this.tempDir, { recursive: true });
+      return (await fs.readdir(directory))
+        .filter((file) => SUBTITLE_EXTENSIONS.includes(path.extname(file).toLowerCase()))
+        .filter((file) => {
+          const name = path.parse(file).name.toLowerCase();
+          // "movie.en.srt" belongs to "movie.mp4", but "10.srt" does not belong to "1.mp4".
+          return name === stem || (name.startsWith(stem) && /^[.\-_ ([]/.test(name.slice(stem.length))) || isSameRelease(videoPath, file);
+        })
+        .map((file) => path.join(directory, file));
     } catch (error) {
-      console.error("Error creating temp directory:", error);
+      console.warn("Could not look for subtitle files:", error);
+      return [];
     }
   }
 
-  async cleanupTempFiles() {
-    try {
-      const files = await fs.readdir(this.tempDir);
-      for (const file of files) {
-        await fs.unlink(path.join(this.tempDir, file));
-      }
-    } catch (error) {
-      console.error("Error cleaning up temp files:", error);
+  embeddedEntry(stream, index): SubtitleEntry {
+    const language = stream.language || "und";
+    const unsupported = IMAGE_SUBTITLES.has(stream.codec);
+    const name = stream.title || `Subtitle Track ${index + 1}`;
+    return {
+      key: `embedded:${stream.index}`,
+      streamIndex: stream.index,
+      language,
+      unsupported,
+      label: `${name} (${this.languageName(language)}) [Embedded]${unsupported ? " – image-based, cannot be shown" : ""}`,
+    };
+  }
+
+  externalEntry(filePath): SubtitleEntry {
+    return { key: filePath, filePath, language: this.detectLanguage(filePath), label: this.getSubtitleLabel(filePath) };
+  }
+
+  languageName(code) {
+    return LANGUAGE_NAMES[String(code).toLowerCase()] || (code && code !== "und" ? code : "Unknown");
+  }
+
+  getSubtitleLabel(filePath) {
+    const cleanName = path.basename(filePath, path.extname(filePath))
+      .replace(/\([^)]*\)/g, "") // Remove parentheses
+      .replace(/\[[^\]]*\]/g, "") // Remove square brackets
+      .replace(/[_.]+/g, " ")
+      .trim();
+    return `${cleanName || path.basename(filePath)} (${this.languageName(this.detectLanguage(filePath))})`;
+  }
+
+  detectLanguage(filePath) {
+    const codes = path.basename(filePath).toLowerCase().matchAll(/(?<=[.[(_-])([a-z]{2,3})(?=[.\])_-])/g);
+    // The language is written last: "The.Man.in.Red.en.srt".
+    const known = [...codes].map((match) => match[1]).filter((code) => LANGUAGE_NAMES[code]);
+    return known.at(-1) ?? "und";
+  }
+
+  // --- Reading ---
+
+  async readVtt(entry: SubtitleEntry): Promise<string> {
+    if (entry.streamIndex !== undefined) {
+      return ipcRenderer.invoke("subtitles:extract", this.currentVideoPath, entry.streamIndex);
     }
+    switch (path.extname(entry.filePath).toLowerCase()) {
+      case ".vtt": return fs.readFile(entry.filePath, "utf8");
+      case ".ttml":
+      case ".dfxp": return this.ttmlToVTT(await fs.readFile(entry.filePath, "utf8"));
+      case ".srt": return this.srtToVtt(entry.filePath);
+      default: return ipcRenderer.invoke("subtitles:convert", entry.filePath);
+    }
+  }
+
+  srtToVtt(filePath): Promise<string> {
+    // Loaded on first use: it costs about 50 ms, and most sessions never open an .srt file.
+    const srt2vtt = require("srt-to-vtt");
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      createReadStream(filePath)
+        .on("error", reject)
+        .pipe(srt2vtt())
+        .on("data", (chunk) => chunks.push(Buffer.from(chunk)))
+        .on("end", () => resolve(Buffer.concat(chunks).toString("utf8")))
+        .on("error", reject);
+    });
   }
 
   async loadSubtitleFile() {
-    const result = await ipcRenderer.invoke("open-subtitle-file");
-    if (result.filePaths.length > 0) {
-      await this.addSubtitleTrack(result.filePaths[0]);
+    const { filePaths = [] } = (await ipcRenderer.invoke("open-subtitle-file")) ?? {};
+    for (const filePath of filePaths) {
+      if (!this.entries.some((entry) => entry.key === filePath)) this.entries.push(this.externalEntry(filePath));
     }
+    if (filePaths.length) await this.setActiveSubtitle(filePaths[0]);
   }
 
-  disableAllTextTracks() {
-    Array.from(this.mediaPlayer.textTracks).forEach((track) => {
-      track.mode = "disabled" as TextTrackMode;
-    });
-  }
+  // --- Showing ---
 
-  clearSubtitles(cleanupFiles = false) {
-    // Disable all text tracks
-    this.disableAllTextTracks();
+  /** @param key an entry key, or null to turn subtitles off. */
+  async setActiveSubtitle(key: string | null) {
+    const request = ++this.request;
+    this.message = "";
+    this.loadingKey = null;
 
-    // Clear cached subtitle URLs
-    for (const [, url] of this.subtitleCache) {
-      if (url.startsWith("blob:")) {
-        URL.revokeObjectURL(url);
+    const entry = key ? this.entries.find((candidate) => candidate.key === key) : null;
+    if (!entry) {
+      this.removeTrack();
+      this.active = null;
+      this.remember(null);
+      this.updateSubtitleMenu();
+      return;
+    }
+
+    if (entry.vtt === undefined) {
+      this.loadingKey = entry.key;
+      this.updateSubtitleMenu();
+      try {
+        const vtt = normalizeVtt(await this.readVtt(entry));
+        if (!vtt.includes("-->")) throw new Error("No subtitle lines were found.");
+        entry.vtt = vtt;
+      } catch (error) {
+        if (request !== this.request) return;
+        console.error("Error loading subtitle:", error);
+        this.loadingKey = null;
+        this.message = `Could not load "${entry.label}".`;
+        this.updateSubtitleMenu();
+        return;
       }
-    }
-    this.subtitleCache.clear();
-
-    // Remove all track elements
-    const tracks = Array.from(this.mediaPlayer.getElementsByTagName("track"));
-    tracks.forEach((track) => {
-      track.remove();
-    });
-
-    // Reset state
-    this.currentSubtitles = [];
-    this.activeTrack = null;
-
-    // Only clear extracted subtitles if cleanupFiles is true
-    if (cleanupFiles) {
-      this.extractedEmbeddedSubtitles.clear();
-      this.cleanupTempFiles();
+      if (request !== this.request) return;
+      this.loadingKey = null;
     }
 
-    // Update UI
+    this.active = entry;
+    this.remember(entry);
+    this.showActive();
     this.updateSubtitleMenu();
   }
 
-  async detectSubtitles(videoPath) {
-    if (!this.autoLoadEnabled && !this.globalSubtitleEnabled) {
-      return;
-    }
+  removeTrack() {
+    if (!this.trackElement) return;
+    this.trackElement.track.mode = "disabled";
+    URL.revokeObjectURL(this.trackElement.src);
+    this.trackElement.remove();
+    this.trackElement = null;
+  }
 
-    if (!videoPath) {
-      return;
-    }
+  showActive() {
+    this.removeTrack();
+    if (!this.active) return;
+    const track = document.createElement("track");
+    track.kind = "subtitles";
+    track.label = this.active.label;
+    track.srclang = this.active.language;
+    track.src = URL.createObjectURL(new Blob([shiftVtt(this.active.vtt, this.subtitleDelay)], { type: "text/vtt" }));
+    this.mediaPlayer.appendChild(track);
+    track.track.mode = "showing";
+    this.trackElement = track;
+  }
 
-    // Reset subtitle delays when loading a new video
-    this.subtitleDelay = 0;
-    this.store.set("subtitleDelay", 0);
+  remember(entry: SubtitleEntry | null) {
+    const video = this.currentVideoPath;
+    if (!video) return;
+    delete this.subtitleHistory[video];
+    delete this.embeddedSubtitleHistory[video];
+    if (entry?.streamIndex !== undefined) this.embeddedSubtitleHistory[video] = { streamIndex: entry.streamIndex, language: entry.language };
+    else if (entry) this.subtitleHistory[video] = entry.filePath;
+    store.set("subtitleHistory", this.subtitleHistory);
+    store.set("embeddedSubtitleHistory", this.embeddedSubtitleHistory);
+  }
+
+  setSubtitleDelay(seconds) {
+    this.subtitleDelay = Math.round(seconds * 10) / 10;
     this.updateDelayDisplay();
-
-    this.currentVideoPath = videoPath;
-    const videoDir = path.dirname(videoPath);
-    const videoName = path.parse(videoPath).name;
-
-    try {
-      // Clear existing subtitles
-      this.clearSubtitles();
-
-      let hasProcessedPreferredSubtitle = false;
-
-      // Get historical preferences
-      const historicalSubtitle = this.subtitleHistory[videoPath];
-      const historicalEmbeddedSubtitle =
-        this.embeddedSubtitleHistory[videoPath];
-
-      // First detect all available external subtitle files
-      const files = await fs.readdir(videoDir);
-      const subtitleFiles = files.filter((file) => {
-        const ext = path.extname(file).toLowerCase();
-        const name = path.parse(file).name;
-        const isSupported = this.supportedFormats.includes(ext);
-        const matchesVideo =
-          name.includes(videoName) ||
-          (isSupported && isSameRelease(videoPath, file));
-        return isSupported && matchesVideo;
-      });
-
-      // Process embedded subtitles if available
-      if (this.ffmpegAvailable) {
-        const embeddedTracks = await this.detectEmbeddedSubtitles(videoPath);
-        this.embeddedSubtitles = embeddedTracks;
-
-        // Reorder tracks to prioritize the last used subtitle
-        if (historicalEmbeddedSubtitle) {
-          const prioritizedTracks = [
-            ...embeddedTracks.filter(
-              (track) => track.index === historicalEmbeddedSubtitle.streamIndex,
-            ),
-            ...embeddedTracks.filter(
-              (track) => track.index !== historicalEmbeddedSubtitle.streamIndex,
-            ),
-          ];
-
-          // Process tracks in the new order
-          for (const track of prioritizedTracks) {
-            try {
-              let subtitlePath;
-              const cacheKey = `${videoPath}_${track.index}`;
-              const isPrioritizedTrack =
-                track.index === historicalEmbeddedSubtitle.streamIndex;
-
-              // Check caches for existing extraction
-              if (this.extractedEmbeddedSubtitles.has(cacheKey)) {
-                subtitlePath = this.extractedEmbeddedSubtitles.get(cacheKey);
-                if (await this.fileExists(subtitlePath)) {
-                  await this.addSubtitleTrack(subtitlePath, true, track);
-
-                  if (isPrioritizedTrack && !hasProcessedPreferredSubtitle) {
-                    await this.setActiveSubtitle(subtitlePath);
-                    hasProcessedPreferredSubtitle = true;
-                  }
-                  continue;
-                }
-              }
-
-              if (this.extractedSubtitlesCache[cacheKey]) {
-                subtitlePath = this.extractedSubtitlesCache[cacheKey];
-                if (await this.fileExists(subtitlePath)) {
-                  this.extractedEmbeddedSubtitles.set(cacheKey, subtitlePath);
-                  await this.addSubtitleTrack(subtitlePath, true, track);
-
-                  if (isPrioritizedTrack && !hasProcessedPreferredSubtitle) {
-                    await this.setActiveSubtitle(subtitlePath);
-                    hasProcessedPreferredSubtitle = true;
-                  }
-                  continue;
-                }
-              }
-
-              // Extract if not found in cache
-              subtitlePath = await this.extractEmbeddedSubtitle(
-                videoPath,
-                track.index,
-              );
-              this.extractedEmbeddedSubtitles.set(cacheKey, subtitlePath);
-              await this.addSubtitleTrack(subtitlePath, true, track);
-
-              if (isPrioritizedTrack && !hasProcessedPreferredSubtitle) {
-                await this.setActiveSubtitle(subtitlePath);
-                hasProcessedPreferredSubtitle = true;
-              }
-            } catch (error) {
-              console.error("Error adding embedded subtitle:", error);
-            }
-          }
-        } else {
-          // If no historical embedded subtitle, process normally
-          for (const track of embeddedTracks) {
-            try {
-              let subtitlePath;
-              const cacheKey = `${videoPath}_${track.index}`;
-
-              if (this.extractedEmbeddedSubtitles.has(cacheKey)) {
-                subtitlePath = this.extractedEmbeddedSubtitles.get(cacheKey);
-                if (await this.fileExists(subtitlePath)) {
-                  await this.addSubtitleTrack(subtitlePath, true, track);
-                  continue;
-                }
-              }
-
-              if (this.extractedSubtitlesCache[cacheKey]) {
-                subtitlePath = this.extractedSubtitlesCache[cacheKey];
-                if (await this.fileExists(subtitlePath)) {
-                  this.extractedEmbeddedSubtitles.set(cacheKey, subtitlePath);
-                  await this.addSubtitleTrack(subtitlePath, true, track);
-                  continue;
-                }
-              }
-
-              subtitlePath = await this.extractEmbeddedSubtitle(
-                videoPath,
-                track.index,
-              );
-              this.extractedEmbeddedSubtitles.set(cacheKey, subtitlePath);
-              await this.addSubtitleTrack(subtitlePath, true, track);
-            } catch (error) {
-              console.error("Error adding embedded subtitle:", error);
-            }
-          }
-        }
-      }
-
-      // Load external subtitles
-      for (const subFile of subtitleFiles) {
-        const fullPath = path.join(videoDir, subFile);
-        await this.addSubtitleTrack(fullPath, false);
-
-        // If this is the historically selected external subtitle and no embedded subtitle
-        // was already activated, activate it
-        if (!hasProcessedPreferredSubtitle && historicalSubtitle === fullPath) {
-          await this.setActiveSubtitle(fullPath);
-          hasProcessedPreferredSubtitle = true;
-        }
-      }
-
-      this.updateSubtitleMenu();
-    } catch (error) {
-      console.error("Error detecting subtitles:", error);
-    }
+    this.showActive();
   }
 
-  async fileExists(filePath) {
-    try {
-      await fs.access(filePath);
-      return true;
-    } catch {
-      return false;
-    }
+  adjustSubtitleDelay(amount) { this.setSubtitleDelay(this.subtitleDelay + amount); }
+
+  resetSubtitleDelay() { this.setSubtitleDelay(0); }
+
+  updateDelayDisplay() {
+    const display = document.getElementById("subtitle-delay-display");
+    if (!display) return;
+    display.textContent = `${this.subtitleDelay > 0 ? "+" : ""}${this.subtitleDelay.toFixed(1)}s`;
+    display.classList.toggle("active", this.subtitleDelay !== 0);
   }
 
-  async extractEmbeddedSubtitle(videoPath, streamIndex) {
-    const outputPath = path.join(
-      this.tempDir,
-      `embedded_${streamIndex}_${Date.now()}.srt`,
-    );
+  // --- TTML ---
 
-    return new Promise((resolve, reject) => {
-      ffmpeg(videoPath)
-        .outputOptions([`-map 0:${streamIndex}`, "-c:s srt"])
-        .output(outputPath)
-        .on("end", () => resolve(outputPath))
-        .on("error", (err) => reject(err))
-        .run();
-    });
-  }
-
-  async addSubtitleTrack(filePath, isEmbedded = false, embedInfo = null) {
-    try {
-      const ext = path.extname(filePath).toLowerCase();
-
-      if (!this.supportedFormats.includes(ext)) {
-        throw new Error("Unsupported subtitle format");
-      }
-
-      // Store the currently active track path before disabling tracks
-      const activeTrackElement = Array.from(
-        this.mediaPlayer.getElementsByTagName("track"),
-      ).find((track) => track.track === this.activeTrack);
-      const activeTrackPath = activeTrackElement?.dataset.originalPath;
-
-      // Only disable the specific track being replaced, not all tracks
-      const existingTracks = Array.from(
-        this.mediaPlayer.getElementsByTagName("track"),
-      );
-      existingTracks.forEach((track) => {
-        const trackEl = track as HTMLTrackElement;
-        if (trackEl.dataset.originalPath === filePath) {
-          trackEl.track.mode = "disabled" as TextTrackMode;
-          trackEl.remove();
-        }
-      });
-
-      let vttPath = filePath;
-      if (ext !== ".vtt") {
-        vttPath = await this.convertToVTT(filePath);
-      }
-
-      const track = document.createElement("track");
-      track.kind = "subtitles";
-      track.label = isEmbedded
-        ? this.getEmbeddedSubtitleLabel(embedInfo)
-        : this.getSubtitleLabel(filePath);
-      track.srclang = isEmbedded
-        ? embedInfo.language
-        : this.detectLanguage(filePath);
-      track.src = vttPath.startsWith("blob:") ? vttPath : pathToFileURL(vttPath).href;
-      track.dataset.originalPath = filePath;
-      track.dataset.isEmbedded = isEmbedded.toString();
-      if (isEmbedded) {
-        track.dataset.streamIndex = embedInfo.index;
-      }
-      track.track.mode = "disabled" as TextTrackMode; // Start with disabled mode
-
-      this.mediaPlayer.appendChild(track);
-      if (!this.currentSubtitles.includes(filePath)) {
-        this.currentSubtitles.push(filePath);
-      }
-
-      // If this is the active track path, re-enable it
-      if (activeTrackPath === filePath) {
-        setTimeout(() => {
-          track.track.mode = "showing";
-          this.activeTrack = track.track;
-        }, 50);
-      }
-      // Otherwise restore the previously active track if there was one
-      else if (activeTrackPath && this.activeTrack) {
-        setTimeout(() => {
-          const currentActiveTrack = Array.from(
-            this.mediaPlayer.getElementsByTagName("track"),
-          ).find((t) => t.dataset.originalPath === activeTrackPath);
-          if (currentActiveTrack) {
-            currentActiveTrack.track.mode = "showing";
-            this.activeTrack = currentActiveTrack.track;
-          }
-        }, 50);
-      }
-
-      this.updateSubtitleMenu();
-      return track;
-    } catch (error) {
-      console.error("Error adding subtitle track:", error);
-      throw error;
-    }
-  }
-
-  getEmbeddedSubtitleLabel(embedInfo) {
-    const language =
-      this.languageCodes[embedInfo.language] || embedInfo.language || "Unknown";
-    // If there's a title, use it; otherwise create a more descriptive label
-    if (embedInfo.title && !embedInfo.title.startsWith("Stream")) {
-      return `${embedInfo.title} (${language}) [Embedded]`;
-    }
-    return `Subtitle Track ${embedInfo.index + 1} (${language}) [Embedded]`;
-  }
-
-  async convertToVTT(filePath) {
-    // Check cache first
-    if (this.subtitleCache.has(filePath)) {
-      return this.subtitleCache.get(filePath);
-    }
-
-    try {
-      const ext = path.extname(filePath).toLowerCase();
-
-      // Handle TTML/DFXP files
-      if (ext === ".ttml" || ext === ".dfxp") {
-        const content = await fs.readFile(filePath, "utf8");
-        const vttContent = await this.ttmlToVTT(content);
-        const blob = new Blob([vttContent], { type: "text/vtt" });
-        const url = URL.createObjectURL(blob);
-        this.subtitleCache.set(filePath, url);
-        return url;
-      }
-
-      // Handle SRT and other formats using existing srt2vtt
-      return new Promise((resolve, reject) => {
-        const chunks = [];
-        createReadStream(filePath)
-          .pipe(srt2vtt())
-          .on("data", (chunk) => chunks.push(chunk))
-          .on("end", () => {
-            // Ensure subtitle content doesn't have timing issues
-            const blob = new Blob(chunks, { type: "text/vtt" });
-            const url = URL.createObjectURL(blob);
-            this.subtitleCache.set(filePath, url);
-            resolve(url);
-          })
-          .on("error", reject);
-      });
-    } catch (error) {
-      console.error("Error converting subtitle:", error);
-      throw error;
-    }
-  }
-
-  resetSubtitleTimingSystem() {
-    // Clear cached subtitle URLs
-    for (const [, url] of this.subtitleCache) {
-      if (url.startsWith("blob:")) {
-        URL.revokeObjectURL(url);
-      }
-    }
-
-    this.subtitleCache.clear();
-    this.subtitleDelay = 0;
-    this.store.set("subtitleDelay", 0);
-    this.store.set("lastSubtitleDelay", 0);
-
-    // If there's an active subtitle, reload it
-    if (this.activeTrack) {
-      const trackElements = Array.from(
-        this.mediaPlayer.getElementsByTagName("track"),
-      );
-      const activeTrack = trackElements.find(
-        (track) => track.track === this.activeTrack,
-      );
-      if (activeTrack) {
-        const filePath = activeTrack.dataset.originalPath;
-        setTimeout(() => {
-          this.setActiveSubtitle(filePath);
-        }, 100);
-      }
-    }
-
-    this.updateDelayDisplay();
-  }
-
-  async ttmlToVTT(ttmlContent) {
+  ttmlToVTT(ttmlContent) {
     const parser = new DOMParser();
     const xmlDoc = parser.parseFromString(ttmlContent, "text/xml");
     const paragraphs = xmlDoc.getElementsByTagName("p");
@@ -1362,192 +487,122 @@ class SubtitlesManager {
     return `${hours.toString().padStart(2, "0")}:${minutes.toString().padStart(2, "0")}:${seconds.toString().padStart(2, "0")}.${milliseconds.toString().padStart(3, "0")}`;
   }
 
-  async setActiveSubtitle(filePath) {
-    // First disable all tracks
-    this.disableAllTextTracks();
-    this.activeTrack = null;
+  // --- Menu ---
 
-    if (filePath) {
-      const trackElements = Array.from(
-        this.mediaPlayer.getElementsByTagName("track"),
-      );
-      const matchingTrack = trackElements.find(
-        (track) => track.dataset.originalPath === filePath,
-      );
+  initializeSubtitleMenu() {
+    const controlsOverlay = document.getElementById("controls-overlay");
+    const advancedOptions = controlsOverlay?.querySelector(".advanced-options");
+    if (!advancedOptions) return;
 
-      if (matchingTrack) {
-        setTimeout(() => {
-          this.disableAllTextTracks();
-          matchingTrack.track.mode = "showing";
-          this.activeTrack = matchingTrack.track;
+    const subtitleButton = document.createElement("button");
+    subtitleButton.className = "control-button";
+    subtitleButton.id = "subtitles-button";
+    subtitleButton.title = "Subtitles and Audio";
+    subtitleButton.innerHTML = `
+      <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 7c0-1.1.9-2 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>
+        <path d="M7 12h3"/>
+        <path d="M14 12h3"/>
+        <path d="M7 16h10"/>
+      </svg>
+    `;
 
-          // Update the last used language
-          this.lastUsedLanguage = matchingTrack.srclang;
-          this.globalSubtitleEnabled = true;
-          this.lastSuccessfulSubtitle = filePath;
-          this.lastSuccessfulLanguage = matchingTrack.srclang;
+    const subtitleMenu = document.createElement("div");
+    subtitleMenu.className = "subtitle-menu";
+    subtitleMenu.style.display = "none";
+    subtitleMenu.innerHTML = `
+      <div class="subtitle-options">
+        <div class="audio-track-list"></div>
+        <div class="subtitle-track-list"></div>
+        <div class="subtitle-message" role="status"></div>
+        <div class="subtitle-delay-controls">
+          <div class="subtitle-delay-header">
+            <span>Subtitle Delay: </span>
+            <span id="subtitle-delay-display"></span>
+          </div>
+          <div class="subtitle-delay-buttons">
+            <button data-delay="-0.1">-0.1s</button>
+            <button id="subtitle-delay-reset">Reset</button>
+            <button data-delay="0.1">+0.1s</button>
+          </div>
+          <div class="subtitle-delay-buttons secondary">
+            <button data-delay="-1">-1.0s</button>
+            <button data-delay="1">+1.0s</button>
+          </div>
+        </div>
+        <div class="subtitle-controls">
+          <button id="load-subtitle">Load Subtitle File</button>
+          <label>
+            <input type="checkbox" id="auto-load-subtitles" ${this.autoLoadEnabled ? "checked" : ""}>
+            Remember subtitles for each video
+          </label>
+        </div>
+      </div>
+    `;
 
-          // Save state for both external and embedded subtitles
-          if (this.currentVideoPath) {
-            if (matchingTrack.dataset.isEmbedded === "true") {
-              this.embeddedSubtitleHistory[this.currentVideoPath] = {
-                streamIndex: parseInt(matchingTrack.dataset.streamIndex),
-                language: matchingTrack.srclang,
-              };
-            } else {
-              this.subtitleHistory[this.currentVideoPath] = filePath;
-            }
-          }
+    advancedOptions.insertBefore(subtitleButton, advancedOptions.firstChild);
+    controlsOverlay.appendChild(subtitleMenu);
 
-          // Only apply subtitle delay if there's an actual non-zero delay set
-          if (this.subtitleDelay !== 0) {
-            this.applySubtitleDelay();
-          }
+    const setOpen = (open) => {
+      subtitleMenu.style.display = open ? "block" : "none";
+      subtitleButton.classList.toggle("active", open);
+    };
+    subtitleButton.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setOpen(subtitleMenu.style.display !== "block");
+    });
+    document.addEventListener("click", () => setOpen(false));
 
-          this.saveSubtitleState();
-          this.updateSubtitleMenu();
-        }, 100);
-      }
-    } else {
-      // Subtitle turned off
-      this.globalSubtitleEnabled = false;
-      if (this.currentVideoPath) {
-        delete this.subtitleHistory[this.currentVideoPath];
-        this.store.set("subtitleHistory", this.subtitleHistory);
-      }
-      this.lastSuccessfulSubtitle = null;
-      this.lastSuccessfulLanguage = null;
-      this.saveSubtitleState();
-      this.updateSubtitleMenu();
-    }
+    subtitleMenu.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const target = e.target as HTMLElement;
+      const subtitle = target.closest<HTMLElement>(".subtitle-item[data-key]");
+      const audio = target.closest<HTMLElement>("[data-audio-index]");
+      if (target.dataset.delay) this.adjustSubtitleDelay(Number(target.dataset.delay));
+      else if (target.id === "subtitle-delay-reset") this.resetSubtitleDelay();
+      else if (target.id === "load-subtitle") this.loadSubtitleFile();
+      else if (audio) this.setAudioTrack(Number(audio.dataset.audioIndex));
+      else if (subtitle && !subtitle.classList.contains("disabled")) this.setActiveSubtitle(subtitle.dataset.key || null);
+    });
+    document.getElementById("auto-load-subtitles").addEventListener("change", (e) => {
+      this.autoLoadEnabled = (e.target as HTMLInputElement).checked;
+      store.set("autoLoadSubtitles", this.autoLoadEnabled);
+    });
+
+    this.updateDelayDisplay();
+    this.updateSubtitleMenu();
   }
 
-  removeAllTracks() {
-    const tracks = Array.from(this.mediaPlayer.getElementsByTagName("track"));
-    tracks.forEach((track) => track.remove());
-    this.activeTrack = null;
+  setAudioTrack(index) {
+    const tracks = Array.from(((this.mediaPlayer as any).audioTracks ?? []) as any[]);
+    tracks.forEach((track, i) => { track.enabled = i === index; });
     this.updateSubtitleMenu();
   }
 
   updateSubtitleMenu() {
-    const trackList = document.querySelector(".subtitle-track-list");
-    if (!trackList) return;
+    const subtitleList = document.querySelector(".subtitle-track-list");
+    const audioList = document.querySelector<HTMLElement>(".audio-track-list");
+    if (!subtitleList || !audioList) return;
 
-    const activeTrack = Array.from(this.mediaPlayer.textTracks).find(
-      (track) => track.mode === "showing",
-    );
-    const activeTrackElement = activeTrack
-      ? Array.from(this.mediaPlayer.getElementsByTagName("track")).find(
-          (track) => track.track === activeTrack,
-        )
-      : null;
+    const item = (entry: SubtitleEntry) => {
+      const state = entry.unsupported ? "disabled" : entry === this.active ? "active" : "";
+      const label = entry.key === this.loadingKey ? `Loading ${entry.label}...` : entry.label;
+      return `<div class="subtitle-item ${state}" data-key="${escapeHtml(entry.key)}">${escapeHtml(label)}</div>`;
+    };
+    subtitleList.innerHTML = `<div class="subtitle-item ${this.active || this.loadingKey ? "" : "active"}" data-key="">Off</div>${this.entries.map(item).join("")}`;
+    document.querySelector(".subtitle-message").textContent = this.message;
 
-    trackList.innerHTML = `
-            <div class="subtitle-item ${!activeTrackElement ? "active" : ""}" data-path="">
-                Off
-            </div>
-            <div class="subtitle-section">
-                ${Array.from(this.mediaPlayer.getElementsByTagName("track"))
-                  .filter((track) => track.dataset.isEmbedded === "true")
-                  .map(
-                    (track) => `
-                        <div class="subtitle-item ${track === activeTrackElement ? "active" : ""}"
-                             data-path="${track.dataset.originalPath.replace(/"/g, "&quot;")}"
-                             data-embedded="true"
-                             data-stream-index="${track.dataset.streamIndex}">
-                            ${track.label}
-                        </div>
-                    `,
-                  )
-                  .join("")}
-            </div>
-            <div class="subtitle-section">
-                ${Array.from(this.mediaPlayer.getElementsByTagName("track"))
-                  .filter((track) => track.dataset.isEmbedded !== "true")
-                  .map(
-                    (track) => `
-                        <div class="subtitle-item ${track === activeTrackElement ? "active" : ""}"
-                             data-path="${track.dataset.originalPath.replace(/"/g, "&quot;")}">
-                            ${track.label}
-                        </div>
-                    `,
-                  )
-                  .join("")}
-            </div>
-        `;
-
-    // Add click handlers
-    trackList.querySelectorAll(".subtitle-item").forEach((item) => {
-      item.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        const path = (item as HTMLElement).dataset.path;
-        await this.setActiveSubtitle(path || null);
-      });
-    });
-  }
-
-  getSubtitleLabel(filePath) {
-    const fileName = path.basename(filePath, path.extname(filePath));
-    const langCode = this.detectLanguage(filePath);
-    const language = this.languageCodes[langCode] || "English"; // Default to English instead of Unknown
-
-    // Try to extract a clean name without language codes
-    let cleanName = fileName
-      .replace(/\.[a-z]{2,3}\./, ".") // Remove language codes
-      .replace(/\([^)]*\)/g, "") // Remove parentheses
-      .replace(/\[[^\]]*\]/g, "") // Remove square brackets
-      .replace(/_+/g, " ") // Replace underscores with spaces
-      .replace(/\.+/g, " ") // Replace dots with spaces
-      .trim();
-
-    return `${cleanName} (${language})`;
-  }
-
-  detectLanguage(filePath) {
-    const fileName = path.basename(filePath).toLowerCase();
-
-    // Look for language patterns in filename
-    const patterns = [
-      /\.([a-z]{2,3})\./, // matches .en. .eng. etc
-      /\[([a-z]{2,3})\]/, // matches [en] [eng] etc
-      /\(([a-z]{2,3})\)/, // matches (en) (eng) etc
-      /_([a-z]{2,3})_/, // matches _en_ _eng_ etc
-      /[-.]([a-z]{2,3})[-.]/, // matches -en- .en. etc
-    ];
-
-    for (const pattern of patterns) {
-      const match = fileName.match(pattern);
-      if (match && match[1]) {
-        const code = match[1].toLowerCase();
-        // Check both the code and the language name
-        if (this.languageCodes[code]) {
-          return code;
-        }
-      }
-    }
-
-    // Default to English if no language is detected
-    return "eng";
-  }
-
-  // Style management
-  updateSubtitleStyle() {
-    const styleSheet = document.styleSheets[0];
-    let cueRule = Array.from(styleSheet.cssRules).find(
-      (rule) => (rule as CSSStyleRule).selectorText === "::cue",
-    );
-
-    if (!cueRule) {
-      styleSheet.insertRule(
-        "::cue { white-space: pre-line; }",
-        styleSheet.cssRules.length,
-      );
-    } else {
-      (cueRule as CSSStyleRule).style.whiteSpace = "pre-line";
-    }
+    // Prepared copies keep every audio track in its original order, so the probe describes them too.
+    const audioTracks = Array.from(((this.mediaPlayer as any).audioTracks ?? []) as any[]);
+    audioList.style.display = audioTracks.length > 1 ? "block" : "none";
+    audioList.innerHTML = audioTracks.length > 1 ? `<div class="subtitle-heading">Audio</div>${audioTracks.map((track, i) => {
+      const stream = this.audioStreams[i] ?? {};
+      const details = [stream.codec?.toUpperCase(), stream.channelLayout].filter(Boolean).join(" ");
+      const label = [stream.title || `Track ${i + 1}`, `(${this.languageName(stream.language || track.language)})`, details].filter(Boolean).join(" ");
+      return `<div class="subtitle-item ${track.enabled ? "active" : ""}" data-audio-index="${i}">${escapeHtml(label)}</div>`;
+    }).join("")}<div class="subtitle-heading">Subtitles</div>` : "";
   }
 }
 
-// Export the class
 module.exports = SubtitlesManager;
 export {};

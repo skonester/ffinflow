@@ -1,6 +1,12 @@
 <!doctype html>
 <html>
     <head>
+        <meta charset="utf-8" />
+        <!-- Everything the page shows is local; the network belongs to the main process. -->
+        <meta
+            http-equiv="Content-Security-Policy"
+            content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' file: data: blob:; media-src 'self' file: blob:; font-src 'self'; connect-src 'self' file: blob: data:"
+        />
         <title>ffinflow</title>
         <link rel="stylesheet" href="styles.css" />
     </head>

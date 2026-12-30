@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const source = fs.readFileSync(path.resolve(__dirname, '../out/modules/fileSystem.js'), 'utf8');
 const joker = 'Joker.Folie.a.Deux.2024.1080p.AMZN.WEBRip.DDP5.1.x265.10bit-GalaxyRG265.mkv';
 
-function loadFileSystem({ existing = [], currentIndex = -1, selection = [joker], metadata = Promise.resolve() } = {}) {
+function loadFileSystem({ existing = [], currentIndex = -1, selection = [joker], tree = { '/media': selection }, links = {}, metadata = Promise.resolve() } = {}) {
   const playback = [];
   const saved = [];
   const alerts = [];
@@ -19,11 +19,11 @@ function loadFileSystem({ existing = [], currentIndex = -1, selection = [joker],
     supportedFormats: ['.mp4', '.mkv'],
     alert: message => alerts.push(message),
     require(name) {
-      if (name === 'electron-store') return class { set(key, value) { saved.push({ key, value: structuredClone(value) }); } };
+      if (name === './store') return { set(key, value) { saved.push({ key, value: structuredClone(value) }); } };
       if (name === 'electron') return { ipcRenderer: { invoke: async channel => channel === 'open-folder' ? { filePaths: ['/media'] } : selection } };
       if (name === 'fs') return { promises: {
-        readdir: async () => selection,
-        stat: async () => ({ isDirectory: () => false }),
+        realpath: async dir => links[dir] ?? dir,
+        readdir: async dir => (tree[dir] ?? []).map(entry => ({ name: entry.replace('/', ''), isDirectory: () => entry.endsWith('/'), isSymbolicLink: () => false })),
       } };
       if (name === 'path') return path;
       throw new Error(`Unexpected dependency: ${name}`);
@@ -78,4 +78,10 @@ test('Open Folder starts its first media file after the existing playlist', asyn
   await api.openFolder();
   assert.deepEqual(playback, [{ filePath: path.join('/media', joker), index: 1 }]);
   assert.equal(state.playlist.length, 3);
+});
+
+test('folder scan sorts naturally and stops when a link points back up the tree', async () => {
+  const inside = path.join('/media', 'Season');
+  const { api } = loadFileSystem({ tree: { '/media': ['ep10.mkv', 'ep2.mkv', 'Season/'], [inside]: ['a.mp4', 'loop/'], [path.join(inside, 'loop')]: ['ep2.mkv'] }, links: { [path.join(inside, 'loop')]: '/media' } });
+  assert.deepEqual([...await api.getMediaFilesFromFolder('/media')], [path.join('/media', 'ep2.mkv'), path.join('/media', 'ep10.mkv'), path.join(inside, 'a.mp4')]);
 });

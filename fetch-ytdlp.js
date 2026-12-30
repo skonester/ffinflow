@@ -23,6 +23,12 @@ async function download(url) {
 }
 
 async function main() {
+  // Linux and macOS need a different binary; the release workflow fetches the Linux one.
+  if (process.platform !== 'win32') {
+    console.log('Skipping yt-dlp.exe: it only runs on Windows.');
+    return;
+  }
+
   if (!fs.existsSync(destinationDir)) fs.mkdirSync(destinationDir, { recursive: true });
 
   if (fs.existsSync(destination)) {

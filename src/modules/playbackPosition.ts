@@ -1,16 +1,20 @@
-const Store = require('electron-store');
-const store = new Store();
+const store = require('./store');
 
 const LAST_POSITIONS_KEY = 'lastPositions';
 const MAX_STORED_POSITIONS = 1000; // Limit number of stored positions to prevent excessive storage
 const MINIMUM_DURATION = 60; // Only store position for media longer than 1 minute
 
-let activeResumeTimer = null;
-let activeDialog = null;
+const FINISHED = 0.95; // From here on the file counts as watched
+
+let dismissActiveDialog = null;
 
 // Function to save last position
 function saveLastPosition(filePath, position, duration) {
-    if (!filePath || !duration || duration < MINIMUM_DURATION || position < MINIMUM_POSITION) return;
+    if (!filePath || !Number.isFinite(duration) || !Number.isFinite(position) || duration < MINIMUM_DURATION || position < MINIMUM_POSITION) return;
+    if (position / duration > FINISHED) {
+        removeLastPosition(filePath);
+        return;
+    }
     
     const positions = getStoredPositions();
     
@@ -46,69 +50,49 @@ function getLastPosition(filePath) {
 // Function to remove last position
 function removeLastPosition(filePath) {
     const positions = getStoredPositions();
+    if (!(filePath in positions)) return;
     delete positions[filePath];
     store.set(LAST_POSITIONS_KEY, positions);
 }
 
-// Helper function to show resume dialog
-function showResumeDialog(filePath, position) {
-    return new Promise(resolve => {
-        // Clean up any existing dialog
-        if (activeDialog) {
-            activeDialog.remove();
-            if (activeResumeTimer) {
-                clearTimeout(activeResumeTimer);
-            }
-        }
+/** Closes an open resume dialog as if "No" was not chosen: its promise resolves to null. */
+function dismissResumeDialog() {
+    if (dismissActiveDialog) dismissActiveDialog(null);
+}
 
+/** Resolves to true (resume), false (start over), or null when another file replaced this one. */
+function showResumeDialog(filePath, position) {
+    dismissResumeDialog();
+    return new Promise(resolve => {
         const template = document.getElementById('resume-dialog-template') as HTMLTemplateElement;
         const dialog = (template.content.cloneNode(true) as DocumentFragment).firstElementChild as HTMLElement;
         dialog.dataset.filePath = filePath;
-        activeDialog = dialog;
+        dialog.querySelector('.resume-time').textContent = formatTime(position);
 
-        const timeElement = dialog.querySelector('.resume-time');
-        timeElement.textContent = formatTime(position);
-
-        let timeLeft = 10;
         const countdownElement = dialog.querySelector('.countdown');
-        countdownElement.textContent = `Auto-starting from beginning in ${timeLeft}s`;
-
-        const countdownInterval = setInterval(() => {
+        let timeLeft = 10;
+        const showCountdown = () => { countdownElement.textContent = `Auto-starting from beginning in ${timeLeft}s`; };
+        showCountdown();
+        const countdown = setInterval(() => {
             timeLeft--;
-            countdownElement.textContent = `Auto-starting from beginning in ${timeLeft}s`;
+            if (timeLeft <= 0) finish(false);
+            else showCountdown();
         }, 1000);
 
-        const cleanupDialog = () => {
-            clearInterval(countdownInterval);
-            if (activeResumeTimer) {
-                clearTimeout(activeResumeTimer);
-                activeResumeTimer = null;
-            }
+        const finish = (answer) => {
+            clearInterval(countdown);
             dialog.remove();
-            activeDialog = null;
+            dismissActiveDialog = null;
+            resolve(answer);
         };
+        dismissActiveDialog = finish;
 
+        (dialog.querySelector('.resume-yes') as HTMLElement).onclick = () => finish(true);
+        (dialog.querySelector('.resume-no') as HTMLElement).onclick = () => finish(false);
         document.getElementById('player-container').appendChild(dialog);
-
-        // Handle user choice
-        (dialog.querySelector('.resume-yes') as HTMLElement).onclick = () => {
-            cleanupDialog();
-            resolve(true);
-        };
-        
-        (dialog.querySelector('.resume-no') as HTMLElement).onclick = () => {
-            cleanupDialog();
-            resolve(false);
-        };
-
-        // Auto-hide dialog after 10 seconds
-        activeResumeTimer = setTimeout(() => {
-            cleanupDialog();
-            resolve(false);
-        }, 10000);
     });
 }
 
-module.exports = { showResumeDialog, removeLastPosition, getLastPosition, saveLastPosition }
+module.exports = { showResumeDialog, dismissResumeDialog, removeLastPosition, getLastPosition, saveLastPosition }
 
 export {};
